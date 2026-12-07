@@ -382,8 +382,6 @@ pub struct ItemResult {
     pub tests: Vec<TestResult>,
     pub error: Option<String>,
     pub skipped: bool,
-    #[serde(skip)]
-    pub response_body: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -455,7 +453,6 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
                 tests: ex.tests.clone(),
                 error: ex.error.clone().or_else(|| if ex.script_errors.is_empty() { None } else { Some(ex.script_errors.join("; ")) }),
                 skipped: ex.skipped,
-                response_body: ex.response.as_ref().map(|r| truncate(&r.text(), 20000)).unwrap_or_default(),
             };
             summary.requests += 1;
             if r.error.is_some() && ex.response.is_none() && !ex.skipped {

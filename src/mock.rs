@@ -32,7 +32,10 @@ pub struct MockServer {
 
 impl MockServer {
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if !self.stop.swap(true, Ordering::Relaxed) {
+            // the accept loop blocks; a throw-away connection wakes it up so it can see the flag
+            let _ = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], self.port)), std::time::Duration::from_millis(500));
+        }
     }
     pub fn url(&self) -> String {
         format!("http://localhost:{}", self.port)
@@ -176,7 +179,6 @@ pub fn start(c: &Collection, port: u16, delay_ms: u64) -> Result<MockServer, Str
     let routes = build_routes(c);
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Cannot bind port {port}: {e}"))?;
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let log = Arc::new(Mutex::new(Vec::new()));
     let n = routes.len();
@@ -185,14 +187,18 @@ pub fn start(c: &Collection, port: u16, delay_ms: u64) -> Result<MockServer, Str
         .name("mock".into())
         .spawn(move || {
             let routes = Arc::new(routes);
-            while !stop2.load(Ordering::Relaxed) {
-                match listener.accept() {
+            // blocking accept: requests are picked up immediately and an idle mock uses no CPU
+            loop {
+                let accepted = listener.accept();
+                if stop2.load(Ordering::Relaxed) {
+                    break;
+                }
+                match accepted {
                     Ok((s, _)) => {
                         let routes = routes.clone();
                         let log = log2.clone();
                         std::thread::spawn(move || handle(s, &routes, &log, delay_ms));
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(50)),
                     Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
                 }
             }
@@ -202,7 +208,6 @@ pub fn start(c: &Collection, port: u16, delay_ms: u64) -> Result<MockServer, Str
 }
 
 fn handle(s: std::net::TcpStream, routes: &[Route], log: &Mutex<Vec<String>>, delay_ms: u64) {
-    let _ = s.set_nonblocking(false);
     let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut w = match s.try_clone() {
         Ok(w) => w,
@@ -294,5 +299,13 @@ mod tests {
         assert_eq!(r.status, 404);
         let r = get(vec![("x-mock-response-name".into(), "missing".into())]);
         assert_eq!(r.text(), "nope");
+        // stopping releases the port
+        let port = m.port;
+        m.stop();
+        let freed = (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        });
+        assert!(freed);
     }
 }

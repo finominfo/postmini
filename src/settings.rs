@@ -82,11 +82,50 @@ pub fn system_proxy() -> Option<ProxyCfg> {
     }
     #[cfg(windows)]
     {
-        if let Some(p) = windows_proxy() {
+        if let Some(p) = cached(windows_proxy) {
             return Some(p);
         }
     }
     None
+}
+
+/// Stale-while-revalidate cache for the OS proxy lookup. On Windows the lookup starts `reg.exe`,
+/// which takes tens of milliseconds at best and seconds when antivirus inspects the new process -
+/// far too slow to repeat for every request. Only the very first call waits for `load`; later
+/// calls answer from the cache and refresh it in the background once it is older than `PROXY_TTL`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cached(load: fn() -> Option<ProxyCfg>) -> Option<ProxyCfg> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    const PROXY_TTL: Duration = Duration::from_secs(30);
+    static CACHE: Mutex<Option<(Instant, Option<ProxyCfg>)>> = Mutex::new(None);
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match &*guard {
+        Some((at, value)) => {
+            let value = value.clone();
+            if at.elapsed() > PROXY_TTL && !REFRESHING.swap(true, Ordering::AcqRel) {
+                drop(guard);
+                let spawned = std::thread::Builder::new().name("proxy".into()).spawn(move || {
+                    let fresh = load();
+                    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh));
+                    REFRESHING.store(false, Ordering::Release);
+                });
+                if spawned.is_err() {
+                    REFRESHING.store(false, Ordering::Release);
+                }
+            }
+            value
+        }
+        None => {
+            // concurrent first callers wait here instead of each starting their own lookup
+            let value = load();
+            *guard = Some((Instant::now(), value.clone()));
+            value
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -122,4 +161,23 @@ fn windows_proxy() -> Option<ProxyCfg> {
         server
     };
     Some(ProxyCfg { url: format!("http://{url}"), bypass, http: true, https: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn os_proxy_lookup_runs_once() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn load() -> Option<ProxyCfg> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Some(ProxyCfg { url: "http://proxy:8080".into(), ..Default::default() })
+        }
+        for _ in 0..50 {
+            assert_eq!(cached(load).map(|p| p.url).as_deref(), Some("http://proxy:8080"));
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
 }

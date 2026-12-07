@@ -46,11 +46,32 @@ rfd = { version = "0.15", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [profile.release]
-opt-level = 3
+# Most of the binary is GUI toolkit, windowing and text-shaping code that is nowhere near a
+# bottleneck (a frame takes well under a millisecond), so it is built for size...
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+# ...while the libraries that do the heavy lifting per request stay at full speed:
+# the script engine, JSON, decompression and hashing.
+# (Overriding the `postmini` package itself to 3 does not work: with LTO the whole program is
+# then optimized at 3 again and the size gain is lost.)
+[profile.release.package.rquickjs-sys]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.brotli-decompressor]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
 
 [profile.dev]
 opt-level = 1

@@ -505,7 +505,7 @@ pub fn show(app: &mut App, idx: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
                 if ui.add_sized([100.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut custom).hint_text("Custom method")).changed() {
                     ui.data_mut(|d| d.insert_temp(id, custom.clone()));
                 }
-                if ui.small_button("Use").clicked() && !custom.trim().is_empty() {
+                if ui.add_enabled(!custom.trim().is_empty(), egui::Button::new("Use").small()).clicked() {
                     m = custom.trim().to_uppercase();
                 }
             });
@@ -659,7 +659,7 @@ fn request_config(ui: &mut Ui, tab: &mut super::ReqTab, vars: &VarContext, dark:
                 });
                 if tab.show_auto_headers {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
-                        for (k, v) in [("Host", "<calculated when request is sent>"), ("User-Agent", "postmini/x (configurable in Settings)"), ("Accept", "*/*"), ("Accept-Encoding", "gzip, deflate, br"), ("Cache-Control", "no-cache (configurable)"), ("Postman-Token", "<random uuid> (configurable)"), ("Content-Type", "<from body mode>"), ("Content-Length", "<calculated when request is sent>"), ("Connection", "close"), ("Authorization", "<from Authorization tab>"), ("Cookie", "<from cookie jar>")] {
+                        for (k, v) in [("Host", "<calculated when request is sent>"), ("User-Agent", "postmini/x (configurable in Settings)"), ("Accept", "*/*"), ("Accept-Encoding", "gzip, deflate, br"), ("Cache-Control", "no-cache (configurable)"), ("Postman-Token", "<random uuid> (configurable)"), ("Content-Type", "<from body mode>"), ("Content-Length", "<calculated when request is sent>"), ("Connection", "keep-alive (close for local servers)"), ("Authorization", "<from Authorization tab>"), ("Cookie", "<from cookie jar>")] {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(k).monospace().weak());
                                 ui.label(RichText::new(v).small().weak());

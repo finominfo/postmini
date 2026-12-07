@@ -4,8 +4,8 @@ Könnyűsúlyú, Postman-kompatibilis API kliens Rustban. Egyetlen ~13 MB-os `.e
 A Postman collection / environment fájlokat (v2.1) közvetlenül olvassa és írja, a szkripteket (`pm.*` API, chai, lodash, CryptoJS, moment, ajv, tv4) beágyazott QuickJS motorban futtatja.
 
 ```
-bin\postmini.exe          grafikus alkalmazás
-bin\postmini-cli.exe      parancssori futtató (newman-kompatibilis), CI-hoz
+bin\postmini.exe          grafikus alkalmazás (parancssorból `run ...` paraméterrel a futtatót is tudja)
+bin\postmini-cli.exe      csak a parancssori futtató (newman-kompatibilis), CI-hoz - GUI nélkül, ezért jóval kisebb
 ```
 
 ## Hogyan készült
@@ -116,6 +116,25 @@ copy target-cli\release\postmini.exe bin\postmini-cli.exe
 ```
 Linuxról Windowsra (mingw-w64): `cargo build --release --target x86_64-pc-windows-gnu --config 'target.x86_64-pc-windows-gnu.linker="x86_64-w64-mingw32-gcc"'`.
 Tesztek: `cargo test` (a `ws_echo` teszt `--ignored`, futó WebSocket echo szervert igényel).
+
+A release profil méretre fordít (`opt-level = "s"`), csak a kérésenként ténylegesen dolgozó könyvtárak
+(QuickJS, serde_json, tömörítés, hash) maradnak `opt-level = 3`-on - lásd `Cargo.toml`. A `console` feature
+a GUI modult ki sem fordítja, így a `postmini-cli` nem tartalmazza az egui-t, a betűkészleteket és a képdekódereket.
+
+## Hálózati réteg - mitől gyors
+
+- **Kapcsolat-újrahasznosítás (keep-alive)**: távoli szerverhez a kapcsolat nyitva marad (max. 90 mp, 12 db), így az
+  ismételt kérések nem fizetik ki újra a DNS + TCP + TLS kézfogást. Újrahasznosított kapcsolatnál a DNS/TCP/TLS idő 0.
+  Ha a szerver közben lezárta, a kérés automatikusan új kapcsolaton megy ki. Helyi (loopback) szerverhez szándékosan
+  nincs keep-alive (`Connection: close`): ott a kapcsolódás ingyen van, viszont az egyszerű fejlesztői szerverek
+  (pl. Python `http.server`) újrahasznosított kapcsolaton minden válasznál késleltetett ACK-ra várnának.
+- **Párhuzamos címpróbálkozás**: ha egy névhez több cím tartozik (tipikusan `localhost` -> `::1`, majd `127.0.0.1`),
+  nem sorban, hanem rövid előnnyel párhuzamosan próbálja őket. Windows alatt egy csak IPv4-en figyelő szervernél a
+  `::1` elutasítása önmagában ~2 másodperc volt minden kérésnél.
+- **Rendszer proxy gyorsítótár**: a Windows proxybeállítás kiolvasása (`reg.exe`) nem kérésenként fut, hanem egyszer,
+  utána 30 mp-enként a háttérben frissül (a proxy átállítása ennyi késéssel érvényesül).
+- **TLS**: a konfiguráció (benne a gyökértanúsítvány-tár és a session cache) újrahasznosul, a tanúsítványtár induláskor
+  a háttérben töltődik be.
 
 ## Példák / tesztelés
 

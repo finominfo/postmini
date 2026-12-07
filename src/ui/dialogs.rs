@@ -199,7 +199,8 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([260.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(new_coll).hint_text("New collection name"));
-                    if ui.button("+ Create collection").clicked() && !new_coll.trim().is_empty() {
+                    let can_create = !new_coll.trim().is_empty();
+                    if ui.add_enabled(can_create, egui::Button::new("+ Create collection")).on_disabled_hover_text("Enter a collection name first").clicked() {
                         let c = crate::model::Collection::new(new_coll.trim());
                         *coll = Some(c.id().to_string());
                         *folder = None;
@@ -687,6 +688,8 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                     if ui.button(RichText::new("Save").strong()).clicked() {
                         app.settings = *draft.clone();
                         app.store.save_settings(&app.settings);
+                        // proxy / certificate changes must not be bypassed by connections opened before them
+                        crate::http::close_idle_connections();
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {

@@ -171,15 +171,24 @@ fn show_result(ui: &mut Ui, tab: &mut ReqTab, res: &super::SendResult, tab_id: u
             });
             if tab.body_view == BodyView::Preview {
                 if is_image {
-                    let uri = format!("bytes://resp-{}-{}.{}", tab_id, r.timings.total_ms as u64, ct.split('/').nth(1).unwrap_or("png").split(';').next().unwrap_or("png"));
+                    let uri = format!("bytes://resp-{}-{}.{}", tab_id, res.seq, ct.split('/').nth(1).unwrap_or("png").split(';').next().unwrap_or("png"));
+                    // register the bytes once per response instead of copying the body every frame
+                    if tab.preview.as_ref().map(|p| p.uri != uri).unwrap_or(true) {
+                        ui.ctx().include_bytes(uri.clone(), r.body.clone());
+                        tab.preview = Some(super::PreviewImage { uri: uri.clone(), ctx: ui.ctx().clone() });
+                    }
                     egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.add(egui::Image::from_bytes(uri, r.body.clone()).max_width(ui.available_width()).fit_to_original_size(1.0));
+                        ui.add(egui::Image::new(egui::ImageSource::Uri(uri.into())).max_width(ui.available_width()).fit_to_original_size(1.0));
                     });
                 } else if ct.contains("html") {
-                    let text = html_to_text(&r.text());
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.add(egui::Label::new(text).selectable(true).wrap());
-                    });
+                    if tab.resp_index.is_none() {
+                        tab.resp_index = Some(TextIndex::new(html_to_text(&r.text()), Lang::Plain));
+                    }
+                    if let Some(idx) = &tab.resp_index {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            ui.add(egui::Label::new(idx.text.as_str()).selectable(true).wrap());
+                        });
+                    }
                 } else {
                     tab.body_view = BodyView::Pretty;
                 }

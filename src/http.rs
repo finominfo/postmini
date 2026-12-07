@@ -5,7 +5,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -188,7 +188,7 @@ pub fn encode_target(s: &str) -> String {
     for (i, &b) in bytes.iter().enumerate() {
         if b == b'%' {
             // keep valid escapes, encode lone %
-            let valid = i + 2 < bytes.len() + 0 && bytes.get(i + 1).map(|c| c.is_ascii_hexdigit()).unwrap_or(false) && bytes.get(i + 2).map(|c| c.is_ascii_hexdigit()).unwrap_or(false);
+            let valid = i + 2 < bytes.len() && bytes.get(i + 1).map(|c| c.is_ascii_hexdigit()).unwrap_or(false) && bytes.get(i + 2).map(|c| c.is_ascii_hexdigit()).unwrap_or(false);
             if valid {
                 out.push('%');
             } else {
@@ -321,7 +321,32 @@ fn host_matches(pattern: &str, host: &str, port: u16) -> bool {
     }
 }
 
+/// Load the trust store in the background so the first HTTPS request does not pay for it.
+pub fn prewarm() {
+    let _ = std::thread::Builder::new().name("prewarm".into()).spawn(|| {
+        let _ = root_store(&None);
+    });
+}
+
+type TlsKey = (bool, String, Option<std::time::SystemTime>, bool);
+
+/// Configs without a client certificate are cached: building one clones the whole trust store,
+/// and reusing it keeps rustls' session cache, so later handshakes with the same server are resumed.
+fn tls_cache() -> &'static Mutex<Vec<(TlsKey, Arc<rustls::ClientConfig>)>> {
+    static CACHE: Mutex<Vec<(TlsKey, Arc<rustls::ClientConfig>)>> = Mutex::new(Vec::new());
+    &CACHE
+}
+
 pub fn tls_config(opts: &HttpOptions, host: &str, port: u16, alpn_http1: bool) -> Result<Arc<rustls::ClientConfig>, String> {
+    let cert = opts.client_certs.iter().find(|c| c.enabled && host_matches(&c.host, host, port));
+    let ca = opts.ca_file.clone().unwrap_or_default();
+    let ca_mtime = if ca.is_empty() { None } else { std::fs::metadata(&ca).and_then(|m| m.modified()).ok() };
+    let key: TlsKey = (opts.verify_ssl, ca, ca_mtime, alpn_http1);
+    if cert.is_none() {
+        if let Some((_, cfg)) = tls_cache().lock().unwrap().iter().find(|(k, _)| *k == key) {
+            return Ok(cfg.clone());
+        }
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
     let builder = if opts.verify_ssl {
@@ -329,7 +354,6 @@ pub fn tls_config(opts: &HttpOptions, host: &str, port: u16, alpn_http1: bool) -
     } else {
         builder.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
     };
-    let cert = opts.client_certs.iter().find(|c| c.enabled && host_matches(&c.host, host, port));
     let mut cfg = match cert {
         Some(c) => {
             let cert_data = std::fs::read(&c.cert_path).map_err(|e| format!("Client cert {}: {e}", c.cert_path))?;
@@ -343,7 +367,15 @@ pub fn tls_config(opts: &HttpOptions, host: &str, port: u16, alpn_http1: bool) -
     if alpn_http1 {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     }
-    Ok(Arc::new(cfg))
+    let cfg = Arc::new(cfg);
+    if cert.is_none() {
+        let mut cache = tls_cache().lock().unwrap();
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.push((key, cfg.clone()));
+    }
+    Ok(cfg)
 }
 
 // ------------------------------------------------------------------ streams
@@ -429,6 +461,8 @@ pub struct Connected {
     pub remote: String,
     pub local: String,
     pub tls_info: Option<String>,
+    /// taken from the keep-alive pool (no DNS/TCP/TLS was needed)
+    pub reused: bool,
 }
 
 fn resolve(host: &str, port: u16, deadline: &Deadline) -> Result<Vec<SocketAddr>, String> {
@@ -440,22 +474,64 @@ fn resolve(host: &str, port: u16, deadline: &Deadline) -> Result<Vec<SocketAddr>
     Ok(addrs)
 }
 
+fn connect_err(e: &io::Error, a: &SocketAddr) -> String {
+    let s = format!("connect {e} {a}");
+    if s.contains("refused") {
+        format!("ECONNREFUSED: {s}")
+    } else {
+        s
+    }
+}
+
+/// Connect to the first address that answers. Addresses are tried in parallel with a short
+/// head start for the earlier ones (like browsers' "happy eyeballs"), because a dead first
+/// address is expensive: on Windows `localhost` resolves to ::1 before 127.0.0.1, and a refused
+/// connection to ::1 alone takes about 2 seconds when the server only listens on IPv4.
 fn tcp_connect(addrs: &[SocketAddr], deadline: &Deadline) -> Result<TcpStream, String> {
-    let mut last = String::new();
-    for a in addrs {
-        let r = match deadline.remaining()? {
-            Some(t) => TcpStream::connect_timeout(a, t),
-            None => TcpStream::connect_timeout(a, Duration::from_secs(30)),
-        };
-        match r {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                return Ok(s);
+    let timeout = |d: &Deadline| -> Result<Duration, String> { Ok(d.remaining()?.unwrap_or(Duration::from_secs(30))) };
+    let ready = |s: TcpStream| {
+        let _ = s.set_nodelay(true);
+        s
+    };
+    if let [only] = addrs {
+        return TcpStream::connect_timeout(only, timeout(deadline)?).map(ready).map_err(|e| connect_err(&e, only));
+    }
+    let (tx, rx) = mpsc::channel::<(SocketAddr, io::Result<TcpStream>)>();
+    let mut queue = addrs.iter().take(6);
+    let mut pending = 0usize;
+    let mut last = String::from("no address to connect to");
+    loop {
+        let wait = match queue.next() {
+            Some(&a) => {
+                let t = timeout(deadline)?;
+                let tx = tx.clone();
+                let spawned = std::thread::Builder::new().name("connect".into()).spawn(move || {
+                    let _ = tx.send((a, TcpStream::connect_timeout(&a, t)));
+                });
+                match spawned {
+                    Ok(_) => pending += 1,
+                    Err(e) => last = format!("connect {e} {a}"),
+                }
+                // head start before the next address is tried as well
+                if a.ip().is_loopback() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(200)
+                }
             }
-            Err(e) => last = format!("connect {} {}", e, a),
+            None if pending == 0 => return Err(last),
+            None => timeout(deadline)?,
+        };
+        match rx.recv_timeout(wait) {
+            Ok((_, Ok(s))) => return Ok(ready(s)),
+            Ok((a, Err(e))) => {
+                pending -= 1;
+                last = connect_err(&e, &a);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(last),
         }
     }
-    Err(if last.contains("refused") { format!("ECONNREFUSED: {last}") } else { last })
 }
 
 fn proxy_for(opts: &HttpOptions, u: &ParsedUrl) -> Option<(ParsedProxy, String)> {
@@ -588,7 +664,8 @@ fn connect_dl(u: &ParsedUrl, opts: &HttpOptions, deadline: &Deadline, alpn_http1
             }
             if secure {
                 // CONNECT tunnel
-                let mut req = format!("CONNECT {h}:{p} HTTP/1.1\r\nHost: {h}:{p}\r\n", h = u.host, p = u.port);
+                let h = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
+                let mut req = format!("CONNECT {h}:{p} HTTP/1.1\r\nHost: {h}:{p}\r\n", p = u.port);
                 if let Some(a) = &proxy_auth {
                     req.push_str(&format!("Proxy-Authorization: {a}\r\n"));
                 }
@@ -642,31 +719,64 @@ fn connect_dl(u: &ParsedUrl, opts: &HttpOptions, deadline: &Deadline, alpn_http1
     } else {
         Stream::Plain(tcp)
     };
-    Ok(Connected { stream, dns_ms, tcp_ms, tls_ms, via_http_proxy, proxy_auth, remote, local, tls_info })
+    Ok(Connected { stream, dns_ms, tcp_ms, tls_ms, via_http_proxy, proxy_auth, remote, local, tls_info, reused: false })
 }
 
 // ------------------------------------------------------------------ request execution
 
-fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str, status: u16, limit: usize, deadline: &Deadline) -> Result<(Vec<u8>, usize, bool), String> {
+struct BodyRead {
+    data: Vec<u8>,
+    /// bytes on the wire (before decompression, including chunk framing)
+    wire: usize,
+    truncated: bool,
+    /// the body ended where the framing said it would, so the connection can be reused
+    complete: bool,
+}
+
+fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str, status: u16, limit: usize, deadline: &Deadline) -> Result<BodyRead, String> {
     let get = |n: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.trim().to_string());
+    let mut out = BodyRead { data: Vec::new(), wire: 0, truncated: false, complete: true };
     if method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status) {
-        return Ok((vec![], 0, false));
+        return Ok(out);
     }
-    let mut body = Vec::new();
-    let mut truncated = false;
+    let mut buf = vec![0u8; 64 * 1024];
+    // read exactly `len` bytes (or everything until EOF when None); false = the peer closed early
+    let mut copy = |rd: &mut R, out: &mut BodyRead, len: Option<usize>, until_close: bool| -> Result<bool, String> {
+        let mut left = len.unwrap_or(usize::MAX);
+        while left > 0 {
+            deadline.remaining()?;
+            let n = match rd.read(&mut buf[..left.min(64 * 1024)]) {
+                Ok(n) => n,
+                Err(e) if until_close && matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => 0,
+                Err(e) => return Err(e.to_string()),
+            };
+            if n == 0 {
+                return Ok(len.is_none());
+            }
+            left -= n;
+            out.wire += n;
+            // once over the limit keep draining but store nothing more, so the kept part has no holes
+            if out.truncated || out.data.len() + n > limit {
+                out.truncated = true;
+            } else {
+                out.data.extend_from_slice(&buf[..n]);
+            }
+        }
+        Ok(true)
+    };
     let te = get("transfer-encoding").unwrap_or_default().to_lowercase();
-    let mut wire = 0usize;
     if te.contains("chunked") {
         loop {
             deadline.remaining()?;
             let line = read_line_raw(rd).map_err(|e| e.to_string())?;
-            wire += line.len() + 2;
+            out.wire += line.len() + 2;
             let size_s = line.split(';').next().unwrap_or("").trim();
             if size_s.is_empty() {
-                // eof
+                // connection ended in the middle of the chunk stream
+                out.complete = false;
                 break;
             }
-            let size = usize::from_str_radix(size_s, 16).map_err(|_| format!("Invalid chunk size: {line}"))?;
+            let size = usize::from_str_radix(size_s, 16).map_err(|_| format!("Invalid chunk size: {}", line.chars().take(40).collect::<String>()))?;
             if size == 0 {
                 // trailers
                 loop {
@@ -677,56 +787,26 @@ fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str,
                 }
                 break;
             }
-            let mut chunk = vec![0u8; size];
-            rd.read_exact(&mut chunk).map_err(|e| e.to_string())?;
-            wire += size + 2;
-            if body.len() + size > limit {
-                truncated = true;
-            } else {
-                body.extend_from_slice(&chunk);
+            // the chunk is streamed through `buf`: its announced size is never allocated up front
+            if !copy(rd, &mut out, Some(size), false)? {
+                out.complete = false;
+                break;
             }
             let mut crlf = [0u8; 2];
-            let _ = rd.read_exact(&mut crlf);
+            if rd.read_exact(&mut crlf).is_err() {
+                out.complete = false;
+                break;
+            }
+            out.wire += 2;
         }
     } else if let Some(cl) = get("content-length").and_then(|c| c.parse::<usize>().ok()) {
-        let mut remaining = cl;
-        let mut buf = vec![0u8; 64 * 1024];
-        while remaining > 0 {
-            deadline.remaining()?;
-            let n = rd.read(&mut buf[..remaining.min(64 * 1024)]).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            remaining -= n;
-            wire += n;
-            if body.len() + n > limit {
-                truncated = true;
-            } else {
-                body.extend_from_slice(&buf[..n]);
-            }
-        }
+        out.complete = copy(rd, &mut out, Some(cl), false)?;
     } else {
-        // read until close
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            deadline.remaining()?;
-            let n = match rd.read(&mut buf) {
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset || e.kind() == io::ErrorKind::ConnectionAborted => 0,
-                Err(e) => return Err(e.to_string()),
-            };
-            if n == 0 {
-                break;
-            }
-            wire += n;
-            if body.len() + n > limit {
-                truncated = true;
-            } else {
-                body.extend_from_slice(&buf[..n]);
-            }
-        }
+        // no framing: the body ends when the server closes the connection
+        copy(rd, &mut out, None, true)?;
+        out.complete = false;
     }
-    Ok((body, wire, truncated))
+    Ok(out)
 }
 
 pub fn decompress(body: Vec<u8>, encoding: &str) -> Vec<u8> {
@@ -789,11 +869,147 @@ fn store_cookies(opts: &HttpOptions, url: &str, headers: &[(String, String)]) {
     }
 }
 
+// ------------------------------------------------------------------ keep-alive pool
+
+/// Idle connections kept open for reuse. A new connection to a remote server costs a DNS lookup,
+/// a TCP handshake and (for https) a TLS handshake - typically 100-500 ms that repeated requests
+/// to the same server do not need to pay again.
+struct Idle {
+    key: String,
+    conn: Connected,
+    since: Instant,
+}
+
+const POOL_MAX_IDLE: Duration = Duration::from_secs(90);
+const POOL_MAX_CONNS: usize = 12;
+
+fn pool() -> &'static Mutex<Vec<Idle>> {
+    static POOL: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
+    &POOL
+}
+
+/// Everything that makes two connections non-interchangeable.
+fn pool_key(u: &ParsedUrl, opts: &HttpOptions) -> String {
+    let proxy = proxy_for(opts, u).map(|(_, url)| url).unwrap_or_default();
+    let cert = opts.client_certs.iter().find(|c| c.enabled && host_matches(&c.host, &u.host, u.port)).map(|c| format!("{}|{}", c.cert_path, c.key_path)).unwrap_or_default();
+    format!("{}://{}:{}|{}|{}|{}|{}", u.scheme, u.host, u.port, proxy, opts.verify_ssl, opts.ca_file.as_deref().unwrap_or(""), cert)
+}
+
+/// A healthy idle connection has nothing to read. EOF means the server closed it; pending
+/// bytes (e.g. a TLS close_notify) mean it is about to.
+fn is_idle_alive(s: &Stream) -> bool {
+    let tcp = s.tcp();
+    if tcp.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut b = [0u8; 1];
+    let r = tcp.peek(&mut b);
+    let restored = tcp.set_nonblocking(false).is_ok();
+    restored && matches!(r, Err(ref e) if e.kind() == io::ErrorKind::WouldBlock)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// lets the pool tests run against servers on 127.0.0.1
+    static POOL_LOOPBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Connections to this machine are not kept: connecting costs nothing there, while simple
+/// development servers (e.g. Python's http.server) write headers and body separately without
+/// TCP_NODELAY, which on a reused connection stalls every response for one delayed-ACK period
+/// (40 ms on Linux, 200 ms on Windows).
+fn poolable(remote: &str) -> bool {
+    #[cfg(test)]
+    if POOL_LOOPBACK.with(|c| c.get()) {
+        return true;
+    }
+    !remote.parse::<SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false)
+}
+
+fn pool_take(key: &str) -> Option<Connected> {
+    let mut p = pool().lock().unwrap();
+    p.retain(|i| i.since.elapsed() < POOL_MAX_IDLE);
+    // newest first: it is the least likely to have been closed by the server
+    while let Some(pos) = p.iter().rposition(|i| i.key == key) {
+        let idle = p.remove(pos);
+        if is_idle_alive(&idle.conn.stream) {
+            return Some(idle.conn);
+        }
+    }
+    None
+}
+
+fn pool_put(key: String, mut conn: Connected) {
+    conn.reused = true;
+    conn.dns_ms = 0.0;
+    conn.tcp_ms = 0.0;
+    conn.tls_ms = 0.0;
+    let mut p = pool().lock().unwrap();
+    p.retain(|i| i.since.elapsed() < POOL_MAX_IDLE);
+    if p.len() >= POOL_MAX_CONNS {
+        p.remove(0);
+    }
+    p.push(Idle { key, conn, since: Instant::now() });
+}
+
+/// Drop all idle connections (settings changed, tests).
+pub fn close_idle_connections() {
+    pool().lock().unwrap().clear();
+}
+
+fn has_token(headers: &[(String, String)], name: &str, token: &str) -> bool {
+    headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+}
+
+/// CR/LF inside a header would let a value (e.g. from a variable) inject extra headers.
+fn header_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(['\r', '\n']) {
+        std::borrow::Cow::Owned(s.replace(['\r', '\n'], " "))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+enum ExchangeError {
+    /// A reused connection turned out to be dead before any response byte arrived: retry on a new one.
+    Stale,
+    Failed(String),
+}
+
+impl From<String> for ExchangeError {
+    fn from(s: String) -> Self {
+        ExchangeError::Failed(s)
+    }
+}
+impl From<&str> for ExchangeError {
+    fn from(s: &str) -> Self {
+        ExchangeError::Failed(s.to_string())
+    }
+}
+
 /// Execute a single HTTP exchange (no redirects)
 fn exchange(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline) -> Result<HttpResponse, String> {
     let u = parse_url(&req.url, !opts.disable_url_encoding)?;
     let start = Instant::now();
-    let mut conn = connect_dl(&u, opts, deadline, true)?;
+    let key = pool_key(&u, opts);
+    while let Some(conn) = pool_take(&key) {
+        match exchange_on(req, opts, deadline, &u, conn, &key, start) {
+            Ok(r) => return Ok(r),
+            Err(ExchangeError::Stale) => continue,
+            Err(ExchangeError::Failed(e)) => return Err(e),
+        }
+    }
+    let conn = connect_dl(&u, opts, deadline, true)?;
+    match exchange_on(req, opts, deadline, &u, conn, &key, start) {
+        Ok(r) => Ok(r),
+        Err(ExchangeError::Failed(e)) => Err(e),
+        Err(ExchangeError::Stale) => Err("socket hang up".into()),
+    }
+}
+
+fn exchange_on(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline, u: &ParsedUrl, mut conn: Connected, key: &str, start: Instant) -> Result<HttpResponse, ExchangeError> {
+    let reused = conn.reused;
+    let poolable = poolable(&conn.remote);
     let request_target = if conn.via_http_proxy { u.to_string() } else { u.target.clone() };
 
     // assemble headers
@@ -802,7 +1018,7 @@ fn exchange(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline) -> Resul
         headers.push(("Host".into(), u.host_header()));
     }
     for (k, v) in &req.headers {
-        headers.push((k.clone(), v.clone()));
+        headers.push((header_safe(k).into_owned(), header_safe(v).into_owned()));
     }
     if let Some(ui) = &u.userinfo {
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
@@ -822,7 +1038,7 @@ fn exchange(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline) -> Resul
         }
     }
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection")) {
-        headers.push(("Connection".into(), "close".into()));
+        headers.push(("Connection".into(), if poolable { "keep-alive" } else { "close" }.into()));
     }
 
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method, request_target);
@@ -835,24 +1051,23 @@ fn exchange(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline) -> Resul
     head.push_str("\r\n");
     let t_req = Instant::now();
     conn.stream.set_timeout(deadline.remaining()?.or(Some(Duration::from_secs(300))));
-    conn.stream.write_all(head.as_bytes()).map_err(|e| format!("Write failed: {e}"))?;
-    if !req.body.is_empty() {
-        conn.stream.write_all(&req.body).map_err(|e| format!("Write failed: {e}"))?;
+    let written = conn.stream.write_all(head.as_bytes()).and_then(|_| if req.body.is_empty() { Ok(()) } else { conn.stream.write_all(&req.body) }).and_then(|_| conn.stream.flush());
+    if let Err(e) = written {
+        return Err(if reused { ExchangeError::Stale } else { ExchangeError::Failed(format!("Write failed: {e}")) });
     }
-    conn.stream.flush().map_err(|e| e.to_string())?;
     let request_ms = ms(t_req.elapsed());
     let t_wait = Instant::now();
-    let mut rd = BufReader::with_capacity(64 * 1024, conn.stream);
+    let Connected { stream, dns_ms, tcp_ms, tls_ms, via_http_proxy, proxy_auth, remote, local, tls_info, .. } = conn;
+    let mut rd = BufReader::with_capacity(64 * 1024, stream);
     // wait for first byte
-    let first = rd.fill_buf().map_err(|e| {
-        if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut {
-            "ESOCKETTIMEDOUT: Response timed out".to_string()
-        } else {
-            format!("Error reading response: {e}")
-        }
-    })?;
-    if first.is_empty() {
-        return Err("socket hang up (server closed connection without response)".into());
+    let first_len = match rd.fill_buf() {
+        Ok(b) => b.len(),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => return Err("ESOCKETTIMEDOUT: Response timed out".into()),
+        Err(_) if reused => return Err(ExchangeError::Stale),
+        Err(e) => return Err(format!("Error reading response: {e}").into()),
+    };
+    if first_len == 0 {
+        return Err(if reused { ExchangeError::Stale } else { "socket hang up (server closed connection without response)".into() });
     }
     let ttfb_ms = ms(t_wait.elapsed());
     let t_dl = Instant::now();
@@ -864,7 +1079,7 @@ fn exchange(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline) -> Resul
         let mut parts = status_line.splitn(3, ' ');
         let version = parts.next().unwrap_or("").to_string();
         if !version.starts_with("HTTP/") {
-            return Err(format!("Invalid HTTP response: {}", status_line.chars().take(80).collect::<String>()));
+            return Err(format!("Invalid HTTP response: {}", status_line.chars().take(80).collect::<String>()).into());
         }
         let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or("Invalid status code")?;
         let reason = parts.next().unwrap_or("").to_string();
@@ -884,11 +1099,17 @@ fn exchange(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline) -> Resul
         }
         break (status, reason, version.trim_start_matches("HTTP/").to_string(), hs, header_bytes);
     };
-    let (body, wire, truncated) = read_body(&mut rd, &resp_headers, &req.method, status, opts.max_response_bytes, deadline)?;
+    let BodyRead { data, wire, truncated, complete } = read_body(&mut rd, &resp_headers, &req.method, status, opts.max_response_bytes, deadline)?;
     let enc = resp_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-encoding")).map(|(_, v)| v.clone()).unwrap_or_default();
-    let body = decompress(body, &enc);
+    let body = decompress(data, &enc);
     let download_ms = ms(t_dl.elapsed());
     store_cookies(opts, &full_url, &resp_headers);
+
+    // hand the connection back if both sides agreed to keep it and nothing is left unread
+    let keep = poolable && complete && !truncated && status != 101 && version == "1.1" && rd.buffer().is_empty() && !has_token(&resp_headers, "connection", "close") && !has_token(&headers, "connection", "close");
+    if keep {
+        pool_put(key.to_string(), Connected { stream: rd.into_inner(), dns_ms, tcp_ms, tls_ms, via_http_proxy, proxy_auth, remote: remote.clone(), local: local.clone(), tls_info: tls_info.clone(), reused: true });
+    }
     Ok(HttpResponse {
         status,
         reason: if reason.is_empty() { status_text(status).to_string() } else { reason },
@@ -897,10 +1118,10 @@ fn exchange(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline) -> Resul
         body,
         header_bytes,
         wire_body_bytes: wire,
-        timings: Timings { dns_ms: conn.dns_ms, tcp_ms: conn.tcp_ms, tls_ms: conn.tls_ms, request_ms, ttfb_ms, download_ms, total_ms: ms(start.elapsed()) },
-        remote_addr: conn.remote,
-        local_addr: conn.local,
-        tls: conn.tls_info,
+        timings: Timings { dns_ms, tcp_ms, tls_ms, request_ms, ttfb_ms, download_ms, total_ms: ms(start.elapsed()) },
+        remote_addr: remote,
+        local_addr: local,
+        tls: tls_info,
         sent: SentRequest { method: req.method.clone(), url: full_url, headers, body_len: req.body.len() },
         redirects: vec![],
         truncated,
@@ -1099,6 +1320,170 @@ pub fn clear_cookies(jar: &CookieJar, domain: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Minimal server: `handler(request_no_on_this_connection, request_head)` returns the raw
+    /// response, or None to close the connection without answering.
+    fn serve(bind: &str, handler: impl Fn(usize, &str) -> Option<Vec<u8>> + Send + Sync + 'static) -> (u16, Arc<AtomicUsize>) {
+        let l = TcpListener::bind(bind).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let c2 = conns.clone();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                c2.fetch_add(1, Ordering::SeqCst);
+                let handler = handler.clone();
+                std::thread::spawn(move || {
+                    let mut w = s.try_clone().unwrap();
+                    let mut rd = BufReader::new(s);
+                    for n in 0.. {
+                        let mut head = String::new();
+                        loop {
+                            let mut line = String::new();
+                            if rd.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                            head.push_str(&line);
+                        }
+                        let cl = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        let mut body = vec![0u8; cl];
+                        rd.read_exact(&mut body).unwrap();
+                        match handler(n, &head) {
+                            Some(resp) => {
+                                w.write_all(&resp).unwrap();
+                                if resp.windows(17).any(|x| x == b"Connection: close") {
+                                    return;
+                                }
+                            }
+                            None => return,
+                        }
+                    }
+                });
+            }
+        });
+        (port, conns)
+    }
+
+    fn get(url: String) -> HttpResponse {
+        execute(&HttpRequest { method: "GET".into(), url, headers: vec![], body: vec![] }, &HttpOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn local_connections_are_not_kept() {
+        let (port, conns) = serve("127.0.0.1:0", |_, _| Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()));
+        for _ in 0..2 {
+            let r = get(format!("http://127.0.0.1:{port}/"));
+            assert!(r.sent.headers.iter().any(|(k, v)| k == "Connection" && v == "close"));
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn keep_alive_reuses_connection() {
+        POOL_LOOPBACK.with(|c| c.set(true));
+        let (port, conns) = serve("127.0.0.1:0", |n, _| Some(format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}").into_bytes()));
+        for i in 0..3 {
+            let r = get(format!("http://127.0.0.1:{port}/"));
+            assert_eq!(r.text(), i.to_string());
+            assert_eq!(r.header("content-length"), Some("1"));
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+        assert!(get(format!("http://127.0.0.1:{port}/")).sent.headers.iter().any(|(k, v)| k == "Connection" && v == "keep-alive"));
+    }
+
+    #[test]
+    fn chunked_response_is_reusable() {
+        POOL_LOOPBACK.with(|c| c.set(true));
+        let (port, conns) = serve("127.0.0.1:0", |_, _| Some(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\nX-Trailer: 1\r\n\r\n".to_vec()));
+        assert_eq!(get(format!("http://127.0.0.1:{port}/")).text(), "abcde");
+        assert_eq!(get(format!("http://127.0.0.1:{port}/")).text(), "abcde");
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn connection_close_and_unframed_bodies_are_not_reused() {
+        POOL_LOOPBACK.with(|c| c.set(true));
+        let (port, conns) = serve("127.0.0.1:0", |_, head| {
+            if head.starts_with("GET /close") {
+                Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec())
+            } else {
+                None
+            }
+        });
+        assert_eq!(get(format!("http://127.0.0.1:{port}/close")).text(), "ok");
+        assert_eq!(get(format!("http://127.0.0.1:{port}/close")).text(), "ok");
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+
+        // body delimited by the server closing the connection
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut b = [0u8; 4096];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\nuntil close");
+            }
+        });
+        assert_eq!(get(format!("http://127.0.0.1:{port}/")).text(), "until close");
+        assert_eq!(get(format!("http://127.0.0.1:{port}/")).text(), "until close");
+    }
+
+    #[test]
+    fn stale_pooled_connection_is_retried() {
+        POOL_LOOPBACK.with(|c| c.set(true));
+        // every connection answers one request and then silently drops the next one
+        let (port, conns) = serve("127.0.0.1:0", |n, _| if n == 0 { Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()) } else { None });
+        for _ in 0..3 {
+            let r = execute(&HttpRequest { method: "POST".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: b"x".to_vec() }, &HttpOptions::default()).unwrap();
+            assert_eq!(r.text(), "ok");
+        }
+        assert!(conns.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn huge_chunk_size_does_not_allocate() {
+        let (port, _) = serve("127.0.0.1:0", |_, _| Some(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nfffffffffff\r\nabc".to_vec()));
+        let l = get(format!("http://127.0.0.1:{port}/"));
+        // would abort the process when the announced chunk size is allocated up front
+        assert!(l.text().starts_with("abc"));
+    }
+
+    #[test]
+    fn response_limit_keeps_a_contiguous_prefix() {
+        let (port, _) = serve("127.0.0.1:0", |_, _| Some(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\naaaa\r\n4\r\nbbbb\r\n1\r\nc\r\n0\r\n\r\n".to_vec()));
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions { max_response_bytes: 6, ..Default::default() }).unwrap();
+        assert!(r.truncated);
+        assert_eq!(r.text(), "aaaa");
+    }
+
+    #[test]
+    fn localhost_does_not_wait_for_dead_ipv6() {
+        // server on IPv4 only, like most dev servers; "localhost" may resolve to ::1 first
+        let (port, _) = serve("127.0.0.1:0", |_, _| Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()));
+        let t = Instant::now();
+        assert_eq!(get(format!("http://localhost:{port}/")).text(), "ok");
+        assert!(t.elapsed() < Duration::from_millis(1000), "took {:?}", t.elapsed());
+        // a dead address in front of a live one must not block either
+        let dead: SocketAddr = "[::1]:1".parse().unwrap();
+        let live: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        assert!(tcp_connect(&[dead, live], &Deadline(None)).is_ok());
+        assert!(tcp_connect(&[dead, "127.0.0.1:1".parse().unwrap()], &Deadline(None)).unwrap_err().contains("ECONNREFUSED"));
+    }
+
+    #[test]
+    fn header_values_cannot_inject_headers() {
+        let (port, _) = serve("127.0.0.1:0", |_, head| {
+            let n = head.lines().filter(|l| l.to_lowercase().starts_with("x-evil")).count();
+            Some(format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}").into_bytes())
+        });
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![("X-A".into(), "1\r\nX-Evil: 1".into())], body: vec![] }, &HttpOptions::default()).unwrap();
+        assert_eq!(r.text(), "0");
+    }
     #[test]
     fn url_parsing() {
         let u = parse_url("https://Example.com:8443/a b?x=1 2&y=%20#frag", true).unwrap();

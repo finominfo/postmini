@@ -67,6 +67,21 @@ pub struct SendResult {
     pub vars_after: VarContext,
     pub coll_id: Option<String>,
     pub env_id: Option<String>,
+    /// unique per response, so cached renderings of an older response are never shown for a newer one
+    pub seq: u64,
+}
+
+/// Image bytes handed to egui for the Preview view. egui caches them (and the decoded texture)
+/// by URI until told otherwise, so they are released when replaced or when the tab is closed.
+pub struct PreviewImage {
+    pub uri: String,
+    pub ctx: egui::Context,
+}
+
+impl Drop for PreviewImage {
+    fn drop(&mut self) {
+        self.ctx.forget_image(&self.uri);
+    }
 }
 
 pub struct ReqTab {
@@ -82,6 +97,7 @@ pub struct ReqTab {
     pub result: Option<SendResult>,
     pub body_view: BodyView,
     pub resp_index: Option<widgets::TextIndex>,
+    pub preview: Option<PreviewImage>,
     pub resp_filter: String,
     pub wrap: bool,
     pub oauth_busy: Option<Receiver<Result<crate::auth::TokenResult, String>>>,
@@ -104,6 +120,7 @@ impl ReqTab {
             result: None,
             body_view: BodyView::Pretty,
             resp_index: None,
+            preview: None,
             resp_filter: String::new(),
             wrap: false,
             oauth_busy: None,
@@ -250,6 +267,13 @@ pub struct App {
 pub fn run() -> Result<(), String> {
     let store = Store::new(crate::storage::data_dir());
     let settings = store.load_settings();
+    // warm up in the background what the first request would otherwise wait for:
+    // the TLS trust store and the OS proxy lookup
+    crate::http::prewarm();
+    let warm = settings.clone();
+    let _ = std::thread::Builder::new().name("prewarm".into()).spawn(move || {
+        let _ = warm.effective_proxy();
+    });
     let mut opts = eframe::NativeOptions::default();
     opts.viewport = egui::ViewportBuilder::default().with_title("postmini").with_inner_size([1280.0, 800.0]).with_min_inner_size([700.0, 450.0]).with_drag_and_drop(true).with_icon(icon());
     opts.persist_window = true;
@@ -528,7 +552,9 @@ impl App {
                 let mut v = vars.clone();
                 let loc = crate::runner::Location { collection: coll.as_ref(), path };
                 let exec = crate::runner::execute_item(&item, &loc, &mut v, &settings, Some(jar), &crate::runner::IterInfo { iteration: 0, count: 1 });
-                let _ = tx.send(SendResult { exec, vars_before: vars, vars_after: v, coll_id, env_id });
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = tx.send(SendResult { exec, vars_before: vars, vars_after: v, coll_id, env_id, seq });
                 ctx2.request_repaint();
             })
             .ok();
@@ -629,9 +655,7 @@ impl App {
         }
         if let TabKind::Request(r) = &mut self.tabs[i].kind {
             r.resp_index = None;
-            if res.exec.visualizer.is_some() && r.resp_section == RespSection::Body {
-                // keep body
-            }
+            r.preview = None;
             if res.exec.response.is_none() && !res.exec.tests.is_empty() {
                 r.resp_section = RespSection::Tests;
             }
