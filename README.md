@@ -1,170 +1,170 @@
 # postmini
 
-Könnyűsúlyú, Postman-kompatibilis API kliens Rustban. Egyetlen ~13 MB-os `.exe`, telepítés és futtatókörnyezet nélkül.
-A Postman collection / environment fájlokat (v2.1) közvetlenül olvassa és írja, a szkripteket (`pm.*` API, chai, lodash, CryptoJS, moment, ajv, tv4) beágyazott QuickJS motorban futtatja.
+A lightweight, Postman-compatible API client written in Rust. A single ~13 MB `.exe`, with no installer and no runtime.
+It reads and writes Postman collection / environment files (v2.1) directly, and runs scripts (`pm.*` API, chai, lodash, CryptoJS, moment, ajv, tv4) in an embedded QuickJS engine.
 
 ```
-bin\postmini.exe          grafikus alkalmazás (parancssorból `run ...` paraméterrel a futtatót is tudja)
-bin\postmini-cli.exe      csak a parancssori futtató (newman-kompatibilis), CI-hoz - GUI nélkül, ezért jóval kisebb
+bin\postmini.exe          GUI application (from the command line it can also act as the runner with `run ...`)
+bin\postmini-cli.exe      command-line runner only (newman-compatible), for CI - no GUI, so much smaller
 ```
 
-## Hogyan készült
+## How it was built
 
-A Postman telepítőjét (dl.pstmn.io) a fejlesztői környezet hálózati szabályai blokkolták, ezért a működést a Postman
-**saját, nyílt forrású futtatómotorjából** elemeztem — ugyanez a kód fut a desktop appban és a newmanben is:
+The Postman installer (dl.pstmn.io) was blocked by the development environment's network rules, so the behaviour was
+analysed from Postman's **own open-source runtime** — the same code runs in the desktop app and in newman:
 `postman-runtime 7.57`, `postman-sandbox 6.9`, `postman-collection 5.3`, `newman 6.2`, `chai-postman`.
-Innen jön pl. a változó-feloldás sorrendje (local → data → environment → collection → globals, max. 19 beágyazott
-feloldás), a szkriptek futási sorrendje (collection → mappa → kérés), az auth-öröklés, a `protocolProfileBehavior`
-beállítások, a body-pruning szabály, a dinamikus `{{$...}}` változók listája és a `pm` API felülete.
+This is where things like the variable resolution order come from (local → data → environment → collection → globals,
+max. 19 levels of nested resolution), the script execution order (collection → folder → request), auth inheritance, the
+`protocolProfileBehavior` settings, the body-pruning rule, the list of dynamic `{{$...}}` variables and the `pm` API surface.
 
-A viselkedést a valódi newmannel vetettem össze ugyanazon a teszt-collectionön (`examples/`): az eredmények
-egyeznek; eltérés csak ott van, ahol a newman 6 sandboxa még nem tud valamit (top-level `await`), amit a Postman
-app 11 és a postmini igen.
+The behaviour was compared against real newman on the same test collection (`examples/`): the results match; the only
+differences are where newman 6's sandbox does not yet support something (top-level `await`) that Postman app 11 and
+postmini do.
 
-## Erőforrás-használat
+## Resource usage
 
-Mérések Linuxon (ugyanaz a kód, mint a Windows build), lokális teszt szerver ellen:
+Measured on Linux (same code as the Windows build), against a local test server:
 
-| Forgatókönyv | Postman / newman | postmini | Arány |
+| Scenario | Postman / newman | postmini | Ratio |
 |---|---|---|---|
-| CLI: 41 kérés, 85 assertion, chai/ajv/lodash/CryptoJS/moment | newman: 158 MB RAM, 1,35 s CPU | 15 MB RAM, 0,16 s CPU | **10,5× RAM, 8,4× CPU** |
-| CLI: 40 kérés, mindegyiken `pm.test` | newman: 150 MB, 1,08 s CPU | 10,6 MB, 0,03 s CPU | **14× RAM, 36× CPU** |
-| CLI: 40 kérés szkript nélkül | newman: 157 MB, 0,79 s CPU | 7,9 MB, <0,01 s CPU | **20× RAM, >80× CPU** |
-| GUI üresjáratban | Postman desktop: ~280 MB induláskor, 450–600 MB néhány collectionnel (publikus mérések) | saját heap ~27 MB, **0% CPU** (csak eseményre rajzol) | |
-| GUI, 5,25 MB-os JSON válasz (630 000 sor) megjelenítve | | +24 MB, UI frame-idő átlag 0,26 ms | |
+| CLI: 41 requests, 85 assertions, chai/ajv/lodash/CryptoJS/moment | newman: 158 MB RAM, 1.35 s CPU | 15 MB RAM, 0.16 s CPU | **10.5× RAM, 8.4× CPU** |
+| CLI: 40 requests, `pm.test` on each | newman: 150 MB, 1.08 s CPU | 10.6 MB, 0.03 s CPU | **14× RAM, 36× CPU** |
+| CLI: 40 requests without scripts | newman: 157 MB, 0.79 s CPU | 7.9 MB, <0.01 s CPU | **20× RAM, >80× CPU** |
+| GUI idle | Postman desktop: ~280 MB at startup, 450–600 MB with a few collections (public measurements) | own heap ~27 MB, **0% CPU** (repaints only on events) | |
+| GUI, 5.25 MB JSON response (630,000 lines) displayed | | +24 MB, average UI frame time 0.26 ms | |
 
-Megjegyzés a GUI-ról: a mérőkörnyezetben nem volt GPU, ezért ott a szoftveres OpenGL (Mesa llvmpipe) további ~67 MB-ot
-és a görgetéskori CPU-t vitte. Valódi Windowsos gépen a GPU-driver ennél kevesebbet foglal; a Windows Feladatkezelőben
-mért értéket a gépeden érdemes megnézni (Postmannel egymás mellett).
+Note on the GUI: the measurement environment had no GPU, so software OpenGL (Mesa llvmpipe) added another ~67 MB and
+the CPU used while scrolling. On a real Windows machine the GPU driver takes less than that; it is worth checking the
+figure in Windows Task Manager on your own machine (side by side with Postman).
 
-Miért ilyen kicsi: nincs Electron/Chromium; az egui reaktív módban csak eseményre rajzol; a JS motor csak akkor jön
-létre, ha van szkript, a beágyazott könyvtárak (chai stb.) csak első használatkor töltődnek be; nagy válaszoknál csak a
-látható sorok kerülnek layoutra; a JSON pretty-print fa-építés nélkül, streamelve formáz.
+Why it is so small: no Electron/Chromium; egui in reactive mode repaints only on events; the JS engine is only created
+when there is a script, and the embedded libraries (chai etc.) are loaded on first use; for large responses only the
+visible lines are laid out; JSON pretty-printing is streamed, without building a tree.
 
-## Funkciók
+## Features
 
-**Kérések**
-- Bármely HTTP metódus (egyedi is), URL-ben `{{változó}}` kiemelés (zöld = definiált, piros = nincs), hover-re a feloldott érték és forrása
-- Query paraméterek ↔ URL kétirányú szinkron, path változók (`/users/:id`), leírások, Bulk Edit
-- Body: none, form-data (szöveg + fájl, több fájl, content-type), x-www-form-urlencoded, raw (Text/JSON/XML/HTML/JavaScript + Beautify), binary, GraphQL (query + variables)
-- cURL beillesztése közvetlenül az URL mezőbe → automatikus import (bash és Windows cmd „Copy as cURL” formátum is)
-- Kérésenkénti beállítások (protocolProfileBehavior): SSL ellenőrzés, redirect követés, eredeti metódus megtartása, Authorization megtartása redirectnél, Referer eltávolítása, body GET-hez, URL-kódolás kikapcsolása, cookie jar kikapcsolása, max. redirect
-- Automatikus fejlécek (User-Agent, Accept, Accept-Encoding, Cache-Control, Postman-Token, Host, Content-Length) megjeleníthetők
-- Dokumentáció (leírás) kérésekhez, mappákhoz, collectionökhöz
+**Requests**
+- Any HTTP method (custom ones too), `{{variable}}` highlighting in the URL (green = defined, red = undefined), resolved value and its source on hover
+- Two-way sync between query parameters and URL, path variables (`/users/:id`), descriptions, Bulk Edit
+- Body: none, form-data (text + file, multiple files, content-type), x-www-form-urlencoded, raw (Text/JSON/XML/HTML/JavaScript + Beautify), binary, GraphQL (query + variables)
+- Paste cURL directly into the URL field → automatic import (both bash and Windows cmd "Copy as cURL" formats)
+- Per-request settings (protocolProfileBehavior): SSL verification, follow redirects, keep original method, keep Authorization on redirect, remove Referer, body for GET, disable URL encoding, disable cookie jar, max. redirects
+- Automatic headers (User-Agent, Accept, Accept-Encoding, Cache-Control, Postman-Token, Host, Content-Length) can be shown
+- Documentation (description) for requests, folders and collections
 
-**Authorization** (öröklés collection → mappa → kérés): No Auth, Inherit, Basic, Bearer, API Key (header/query), JWT Bearer (HS256/384/512), Digest (automatikus challenge-response, MD5/SHA-256/-sess, qop), OAuth 1.0 (HMAC-SHA1/256/512, PLAINTEXT, header/body/URL), OAuth 2.0 (token kézzel vagy „Get New Access Token”: Authorization Code, PKCE, Implicit, Password, Client Credentials, Refresh; böngészős bejelentkezés lokális callbackkel), Hawk, AWS Signature v4 (header és presigned URL), Akamai EdgeGrid
+**Authorization** (inherited collection → folder → request): No Auth, Inherit, Basic, Bearer, API Key (header/query), JWT Bearer (HS256/384/512), Digest (automatic challenge-response, MD5/SHA-256/-sess, qop), OAuth 1.0 (HMAC-SHA1/256/512, PLAINTEXT, header/body/URL), OAuth 2.0 (token entered manually or "Get New Access Token": Authorization Code, PKCE, Implicit, Password, Client Credentials, Refresh; browser sign-in with a local callback), Hawk, AWS Signature v4 (header and presigned URL), Akamai EdgeGrid
 
-**Válasz**
-- Pretty (JSON/XML/HTML formázva, szintaxis-kiemeléssel), Raw, Preview (képek megjelenítése, HTML szövegként), soronkénti szűrés, sortörés, másolás
-- Státusz, idő (DNS / TCP / TLS / TTFB / letöltés bontásban), méret (fejléc/body, tömörített/kicsomagolt), távoli/helyi cím, TLS verzió és cipher
-- Cookies, Headers, Test Results (All/Passed/Skipped/Failed), Timeline (elküldött fejlécek, redirect lánc), Visualize (template + adat)
-- Mentés példaként (example), fájlba, vágólapra
+**Response**
+- Pretty (formatted JSON/XML/HTML with syntax highlighting), Raw, Preview (images rendered, HTML as text), line filter, word wrap, copy
+- Status, time (broken down into DNS / TCP / TLS / TTFB / download), size (headers/body, compressed/uncompressed), remote/local address, TLS version and cipher
+- Cookies, Headers, Test Results (All/Passed/Skipped/Failed), Timeline (sent headers, redirect chain), Visualize (template + data)
+- Save as example, to file, to clipboard
 
-**Szkriptek** (Pre-request és Tests, collection/mappa/kérés szinten, Postman-sorrendben)
+**Scripts** (Pre-request and Tests, at collection/folder/request level, in Postman order)
 - `pm.environment / globals / collectionVariables / variables / iterationData` (get/set/unset/has/clear/toObject/replaceIn)
-- `pm.request` módosítható (headers add/upsert/remove, url.query, body, auth), `pm.response` (code, status, headers, json(), text(), responseTime, responseSize, cookies)
-- `pm.test` (szinkron, async/Promise, `done` callback), `pm.test.skip`, `pm.expect` (valódi chai 4), `pm.response.to.have.status/header/body/jsonBody/jsonSchema`, `.to.be.ok/success/clientError/serverError/notFound/json/withBody` …
-- `pm.sendRequest` (callback és `await`), `pm.cookies` + `pm.cookies.jar()`, `pm.info`, `pm.execution.setNextRequest/skipRequest/location`, `pm.visualizer.set`
+- `pm.request` is modifiable (headers add/upsert/remove, url.query, body, auth), `pm.response` (code, status, headers, json(), text(), responseTime, responseSize, cookies)
+- `pm.test` (sync, async/Promise, `done` callback), `pm.test.skip`, `pm.expect` (real chai 4), `pm.response.to.have.status/header/body/jsonBody/jsonSchema`, `.to.be.ok/success/clientError/serverError/notFound/json/withBody` …
+- `pm.sendRequest` (callback and `await`), `pm.cookies` + `pm.cookies.jar()`, `pm.info`, `pm.execution.setNextRequest/skipRequest/location`, `pm.visualizer.set`
 - Top-level `await`, `setTimeout/setInterval`, `console.log/info/warn/error`
-- `require('lodash' | 'chai' | 'crypto-js' | 'moment' | 'ajv' | 'tv4' | 'uuid' | 'xml2js' | 'csv-parse/lib/sync' | 'atob' | 'btoa')`, globális `_`, `CryptoJS`, `tv4`, `moment`, `xml2Json`, `Buffer`
-- Régi (legacy) API: `tests[...]`, `postman.setEnvironmentVariable…`, `responseBody`, `responseCode`, `responseHeaders`, `responseTime`, `environment`, `globals`, `data`
-- Snippet lista a szerkesztő mellett (mint a Postmanben), szkript-timeout és memórialimit
+- `require('lodash' | 'chai' | 'crypto-js' | 'moment' | 'ajv' | 'tv4' | 'uuid' | 'xml2js' | 'csv-parse/lib/sync' | 'atob' | 'btoa')`, global `_`, `CryptoJS`, `tv4`, `moment`, `xml2Json`, `Buffer`
+- Legacy API: `tests[...]`, `postman.setEnvironmentVariable…`, `responseBody`, `responseCode`, `responseHeaders`, `responseTime`, `environment`, `globals`, `data`
+- Snippet list beside the editor (as in Postman), script timeout and memory limit
 
-**Változók**: environmentek (default/secret típus, bulk edit, export/import), globals, collection változók, adatfájl (CSV/JSON) változók, lokális változók, 100+ dinamikus változó (`{{$guid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`, `{{$randomEmail}}`, `{{$randomFullName}}` …), környezet gyorsnézet (👁) szerkeszthető értékekkel
+**Variables**: environments (default/secret type, bulk edit, export/import), globals, collection variables, data file (CSV/JSON) variables, local variables, 100+ dynamic variables (`{{$guid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`, `{{$randomEmail}}`, `{{$randomFullName}}` …), environment quick look (👁) with editable values
 
-**Collectionök**: fa nézet, drag & drop átrendezés (mappába / elé), jobb-klikk menü (hozzáadás, átnevezés, duplikálás, törlés, mozgatás, export, futtatás, mock), szűrés, mappa- és collection-beállítások (auth, szkriptek, változók, leírás, viselkedés), mentett példák (examples)
+**Collections**: tree view, drag & drop reordering (into a folder / before an item), right-click menu (add, rename, duplicate, delete, move, export, run, mock), filtering, folder and collection settings (auth, scripts, variables, description, behaviour), saved examples
 
-**Collection Runner**: kérések kiválasztása és sorrendje, iterációk, késleltetés, adatfájl (CSV/JSON), `setNextRequest` folyamvezérlés, leállítás első hibánál, változók perzisztálása, élő eredmények, szűrés, export
+**Collection Runner**: choose and order requests, iterations, delay, data file (CSV/JSON), `setNextRequest` flow control, stop on first failure, persist variables, live results, filtering, export
 
-**CLI (newman-kompatibilis)**: `postmini-cli run collection.json -e env.json -g globals.json -n 3 -d data.csv --folder X --env-var k=v --global-var k=v --delay-request 100 --timeout-request 5000 -k --bail --reporter-json-export out.json --reporter-junit-export junit.xml --export-environment env-out.json --export-globals … --export-collection … --ssl-client-cert … --ssl-client-key … --ssl-extra-ca-certs … --proxy …` (kilépési kód 1 hiba esetén)
+**CLI (newman-compatible)**: `postmini-cli run collection.json -e env.json -g globals.json -n 3 -d data.csv --folder X --env-var k=v --global-var k=v --delay-request 100 --timeout-request 5000 -k --bail --reporter-json-export out.json --reporter-junit-export junit.xml --export-environment env-out.json --export-globals … --export-collection … --ssl-client-cert … --ssl-client-key … --ssl-extra-ca-certs … --proxy …` (exit code 1 on failure)
 
-**Egyéb**
-- Import: Postman collection v1 / v2.0 / v2.1, environment, globals, OpenAPI 3 / Swagger 2 (JSON és YAML; mappák tagek szerint, példa body-k sémából, auth, példa válaszok), cURL, fájlból, szövegből, URL-ről, drag & drop
-- Export: collection v2.1, environment, globals, runner eredmények
-- Kódgenerálás 19 nyelvre: cURL, cURL (Windows cmd), PowerShell, HTTPie, wget, nyers HTTP, JS fetch, Node axios, Python requests, Python http.client, Go, Java OkHttp, C# HttpClient, PHP cURL, Ruby, Rust reqwest, Swift, Kotlin, Dart
-- History (dátum szerint, szűrés, mentés collectionbe), több fül (nem mentett jelzés, középső klikk zárás, fülek megmaradnak újraindításkor)
-- Console: hálózati napló (kérés/válasz fejlécek, body), szkript logok, hibák
-- Cookie-kezelő (domainenként, hozzáadás, törlés), cookie jar perzisztens
-- WebSocket kliens (fejlécek, üzenetküldés, ping, üzenetlista szűréssel, wss is)
-- Lokális mock szerver a mentett példákból (`x-mock-response-name`, `x-mock-response-code`, path változók, késleltetés, CORS, napló)
-- Beállítások: timeout, SSL ellenőrzés, redirectek, max. válaszméret, User-Agent, proxy (nincs / rendszer: env + Windows Internet Settings / egyedi HTTP vagy SOCKS5, auth, bypass lista), CA tanúsítványok, kliens tanúsítványok (PEM, host szerint), téma (sötét/világos), zoom, betűméret, munkakönyvtár a relatív fájlútvonalakhoz
-- Gyorsbillentyűk: Ctrl+Enter küldés, Ctrl+S mentés, Ctrl+Shift+S mentés másként, Ctrl+T/N új fül, Ctrl+W bezárás, Ctrl+Tab váltás, Ctrl+O import, Ctrl+, beállítások, Ctrl+B oldalsáv, Ctrl+Alt+C console, Ctrl +/−/0 zoom
+**Other**
+- Import: Postman collection v1 / v2.0 / v2.1, environment, globals, OpenAPI 3 / Swagger 2 (JSON and YAML; folders by tag, example bodies from schemas, auth, example responses), cURL, from file, from text, from URL, drag & drop
+- Export: collection v2.1, environment, globals, runner results
+- Code generation for 19 targets: cURL, cURL (Windows cmd), PowerShell, HTTPie, wget, raw HTTP, JS fetch, Node axios, Python requests, Python http.client, Go, Java OkHttp, C# HttpClient, PHP cURL, Ruby, Rust reqwest, Swift, Kotlin, Dart
+- History (by date, filtering, save to collection), multiple tabs (unsaved indicator, middle-click to close, tabs restored on restart)
+- Console: network log (request/response headers, body), script logs, errors
+- Cookie manager (per domain, add, delete), persistent cookie jar
+- WebSocket client (headers, sending messages, ping, message list with filtering, wss too)
+- Local mock server from saved examples (`x-mock-response-name`, `x-mock-response-code`, path variables, delay, CORS, log)
+- Settings: timeout, SSL verification, redirects, max. response size, User-Agent, proxy (none / system: env + Windows Internet Settings / custom HTTP or SOCKS5, auth, bypass list), CA certificates, client certificates (PEM, per host), theme (dark/light), zoom, font size, working directory for relative file paths
+- Keyboard shortcuts: Ctrl+Enter send, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+T/N new tab, Ctrl+W close, Ctrl+Tab switch, Ctrl+O import, Ctrl+, settings, Ctrl+B sidebar, Ctrl+Alt+C console, Ctrl +/−/0 zoom
 
-## Ami nincs benne (és miért)
+## What's not included (and why)
 
-- Felhőfunkciók: fiók, csapat-munkaterületek, szinkron, API Builder, Monitors, Flows, Postbot (AI), publikus dokumentáció — ezek a Postman szervereihez kötöttek. A postmini mindent helyben tárol, sima JSON fájlokban (git-tel verziózható).
-- HTTP/2, gRPC, MQTT, Socket.IO, GraphQL séma-lekérdezés/autocomplete
-- NTLM és ASAP auth, JWT RS*/ES* algoritmusok (a mezők megmaradnak a kompatibilitás miatt)
-- `pm.visualizer` HTML-renderelése (a template és az adat látszik), HTML preview böngészőmotorral (szövegként jelenik meg)
-- `pm.require` csomagkönyvtár, Postman Vault, `pm.execution.runRequest`
-- Initial / current érték szétválasztása a változóknál (egy érték van, mint a v2.1 fájlformátumban)
-- Interceptor / proxy-alapú forgalomrögzítés
+- Cloud features: account, team workspaces, sync, API Builder, Monitors, Flows, Postbot (AI), public documentation — these are tied to Postman's servers. postmini stores everything locally in plain JSON files (which can be versioned with git).
+- HTTP/2, gRPC, MQTT, Socket.IO, GraphQL schema introspection/autocomplete
+- NTLM and ASAP auth, JWT RS*/ES* algorithms (the fields are kept for compatibility)
+- HTML rendering of `pm.visualizer` (the template and data are shown), HTML preview with a browser engine (shown as text)
+- `pm.require` package library, Postman Vault, `pm.execution.runRequest`
+- Separate initial / current values for variables (there is one value, as in the v2.1 file format)
+- Interceptor / proxy-based traffic capture
 
-## Adatok helye
+## Data location
 
-`%APPDATA%\postmini` (collectionök: `collections\<id>.postman_collection.json`, environmentek, globals, history, cookie-k, beállítások).
-Hordozható mód: hozz létre egy `postmini-data` mappát a `postmini.exe` mellett — ekkor oda ment. Más hely: `POSTMINI_HOME` környezeti változó.
+`%APPDATA%\postmini` (collections: `collections\<id>.postman_collection.json`, environments, globals, history, cookies, settings).
+Portable mode: create a `postmini-data` folder next to `postmini.exe` — data is then saved there. Another location: the `POSTMINI_HOME` environment variable.
 
-## Fordítás
+## Building
 
-Windows, natívan (Rust + Visual Studio Build Tools a QuickJS és ring C kódjához):
+On Windows, natively (Rust + Visual Studio Build Tools for the QuickJS and ring C code):
 ```
 cargo build --release
 copy target\release\postmini.exe bin\
 cargo build --release --features console --target-dir target-cli
 copy target-cli\release\postmini.exe bin\postmini-cli.exe
 ```
-Linuxról Windowsra (mingw-w64): `cargo build --release --target x86_64-pc-windows-gnu --config 'target.x86_64-pc-windows-gnu.linker="x86_64-w64-mingw32-gcc"'`.
-Tesztek: `cargo test` (a `ws_echo` teszt `--ignored`, futó WebSocket echo szervert igényel).
+Cross-compiling from Linux to Windows (mingw-w64): `cargo build --release --target x86_64-pc-windows-gnu --config 'target.x86_64-pc-windows-gnu.linker="x86_64-w64-mingw32-gcc"'`.
+Tests: `cargo test` (the `ws_echo` test is `--ignored` and needs a running WebSocket echo server).
 
-A release profil méretre fordít (`opt-level = "s"`), csak a kérésenként ténylegesen dolgozó könyvtárak
-(QuickJS, serde_json, tömörítés, hash) maradnak `opt-level = 3`-on - lásd `Cargo.toml`. A `console` feature
-a GUI modult ki sem fordítja, így a `postmini-cli` nem tartalmazza az egui-t, a betűkészleteket és a képdekódereket.
+The release profile optimizes for size (`opt-level = "s"`); only the libraries that do real work on every request
+(QuickJS, serde_json, compression, hashing) stay at `opt-level = 3` - see `Cargo.toml`. The `console` feature
+doesn't compile the GUI module at all, so `postmini-cli` contains no egui, fonts or image decoders.
 
-## Hálózati réteg - mitől gyors
+## Network layer - what makes it fast
 
-- **Kapcsolat-újrahasznosítás (keep-alive)**: távoli szerverhez a kapcsolat nyitva marad (max. 90 mp, 12 db), így az
-  ismételt kérések nem fizetik ki újra a DNS + TCP + TLS kézfogást. Újrahasznosított kapcsolatnál a DNS/TCP/TLS idő 0.
-  Ha a szerver közben lezárta, a kérés automatikusan új kapcsolaton megy ki. Helyi (loopback) szerverhez szándékosan
-  nincs keep-alive (`Connection: close`): ott a kapcsolódás ingyen van, viszont az egyszerű fejlesztői szerverek
-  (pl. Python `http.server`) újrahasznosított kapcsolaton minden válasznál késleltetett ACK-ra várnának.
-- **Párhuzamos címpróbálkozás**: ha egy névhez több cím tartozik (tipikusan `localhost` -> `::1`, majd `127.0.0.1`),
-  nem sorban, hanem rövid előnnyel párhuzamosan próbálja őket. Windows alatt egy csak IPv4-en figyelő szervernél a
-  `::1` elutasítása önmagában ~2 másodperc volt minden kérésnél.
-- **Rendszer proxy gyorsítótár**: a Windows proxybeállítás kiolvasása (`reg.exe`) nem kérésenként fut, hanem egyszer,
-  utána 30 mp-enként a háttérben frissül (a proxy átállítása ennyi késéssel érvényesül).
-- **TLS**: a konfiguráció (benne a gyökértanúsítvány-tár és a session cache) újrahasznosul, a tanúsítványtár induláskor
-  a háttérben töltődik be.
+- **Connection reuse (keep-alive)**: connections to remote servers stay open (max. 90 s, 12 connections), so repeated
+  requests don't pay for the DNS + TCP + TLS handshake again. On a reused connection the DNS/TCP/TLS time is 0.
+  If the server has closed it in the meantime, the request is automatically sent on a new connection. For local
+  (loopback) servers there is intentionally no keep-alive (`Connection: close`): connecting is free there, while simple
+  development servers (e.g. Python `http.server`) would wait for a delayed ACK on every response over a reused connection.
+- **Parallel address attempts**: when a name resolves to several addresses (typically `localhost` -> `::1`, then
+  `127.0.0.1`), they are tried in parallel with a short head start rather than one after another. On Windows, with a
+  server listening only on IPv4, the rejection of `::1` alone cost ~2 seconds on every request.
+- **System proxy cache**: the Windows proxy settings (`reg.exe`) are not read per request but once, then refreshed in
+  the background every 30 s (a proxy change takes effect with that much delay).
+- **TLS**: the configuration (including the root certificate store and the session cache) is reused; the certificate
+  store is loaded in the background at startup.
 
-## Példák / tesztelés
+## Examples / testing
 
-`examples/` — `selftest.postman_collection.json` (20 kérés, 40+ assertion: szkriptek, auth, cookie, redirect, gzip,
+`examples/` — `selftest.postman_collection.json` (20 requests, 40+ assertions: scripts, auth, cookies, redirects, gzip,
 chunked, multipart, GraphQL, XML, sendRequest, setNextRequest …), `env.json`, `data.csv`, `upload.txt`,
-`petstore.yaml` (OpenAPI), és `test_server.py` (postman-echo-szerű lokális szerver, HTTP 8765 + HTTPS 8766).
+`petstore.yaml` (OpenAPI), and `test_server.py` (a postman-echo-like local server, HTTP 8765 + HTTPS 8766).
 
 ```
 python examples\test_server.py
 bin\postmini-cli.exe run examples\selftest.postman_collection.json -e examples\env.json -d examples\data.csv -k --working-dir examples
 ```
-Az „Expected failure” teszt szándékosan bukik.
+The "Expected failure" test fails on purpose.
 
-## Projektszerkezet
+## Project structure
 
 ```
-src/model.rs      Postman Collection v2.1 adatmodell (ismeretlen mezőket megőrzi)
-src/vars.rs       változó-scope-ok, {{}} feloldás, dinamikus változók
-src/http.rs       saját HTTP/1.1 kliens (rustls, proxy, SOCKS5, redirect, cookie, gzip/deflate/br, időzítések)
-src/auth.rs       összes auth + OAuth2 token lekérés
-src/prepare.rs    kérés előkészítése (body módok, multipart, alapértelmezett fejlécek)
-src/script.rs     QuickJS sandbox, újrahasznosított engine
-js/prelude.js     a pm API JavaScript implementációja
-js/lib/           beágyazott chai, lodash, crypto-js, moment, ajv, tv4 (MIT)
-src/runner.rs     kérés-életciklus és Collection Runner
-src/cli.rs        newman-kompatibilis CLI (JSON / JUnit riport)
+src/model.rs      Postman Collection v2.1 data model (preserves unknown fields)
+src/vars.rs       variable scopes, {{}} resolution, dynamic variables
+src/http.rs       custom HTTP/1.1 client (rustls, proxy, SOCKS5, redirects, cookies, gzip/deflate/br, timings)
+src/auth.rs       all auth methods + OAuth2 token retrieval
+src/prepare.rs    request preparation (body modes, multipart, default headers)
+src/script.rs     QuickJS sandbox, reused engine
+js/prelude.js     JavaScript implementation of the pm API
+js/lib/           embedded chai, lodash, crypto-js, moment, ajv, tv4 (MIT)
+src/runner.rs     request lifecycle and Collection Runner
+src/cli.rs        newman-compatible CLI (JSON / JUnit reports)
 src/importer.rs   cURL, Postman v1, OpenAPI/Swagger import
-src/codegen.rs    kódgenerálás
-src/mock.rs       lokális mock szerver
-src/ws.rs         WebSocket kliens
-src/storage.rs    munkaterület tárolása
-src/ui/           egui felület
+src/codegen.rs    code generation
+src/mock.rs       local mock server
+src/ws.rs         WebSocket client
+src/storage.rs    workspace storage
+src/ui/           egui interface
 ```
