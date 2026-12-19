@@ -6,16 +6,20 @@ description = "Lightweight Postman-compatible API client written in Rust"
 license = "MIT"
 
 [features]
-# build a console-subsystem executable on Windows (postmini-cli.exe)
+default = ["gui"]
+# the GUI and the toolkit, fonts and image decoders it needs; only the `ui` module uses these
+gui = ["dep:eframe", "dep:egui", "dep:egui_extras", "dep:image", "dep:rfd"]
+# build a console-subsystem executable on Windows (postmini-cli.exe), the collection runner only;
+# use it with --no-default-features so the GUI dependencies are not built at all
 console = []
 
 [dependencies]
 # "clipboard" is required: without it egui-winit falls back to an app-internal clipboard,
 # so Ctrl+V only sees text copied inside postmini and the Copy buttons never reach the OS.
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
-egui = { version = "0.37", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
-egui_extras = { version = "0.37", default-features = false, features = ["image"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp"] }
+eframe = { version = "0.37", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
+egui = { version = "0.37", optional = true, default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui_extras = { version = "0.37", optional = true, default-features = false, features = ["image"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
@@ -44,7 +48,7 @@ csv = "1"
 dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
-rfd = { version = "0.15", default-features = false }
+rfd = { version = "0.15", optional = true, default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [profile.release]

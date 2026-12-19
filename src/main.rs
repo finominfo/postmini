@@ -19,7 +19,12 @@ mod ui;
 mod vars;
 mod ws;
 
-/// `--features console` builds postmini-cli: the collection runner only. The GUI module is not
+#[cfg(not(any(feature = "gui", feature = "console")))]
+compile_error!("build with the default `gui` feature, or with `--no-default-features --features console` for postmini-cli");
+#[cfg(all(feature = "gui", feature = "console"))]
+compile_error!("the `console` build has no GUI: use `--no-default-features --features console`");
+
+/// `--no-default-features --features console` builds postmini-cli: the collection runner only. The GUI module is not
 /// compiled in, so the toolkit, fonts and image decoders are left out of the executable.
 #[cfg(feature = "console")]
 fn main() {

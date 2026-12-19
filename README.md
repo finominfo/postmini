@@ -111,15 +111,16 @@ On Windows, natively (Rust + Visual Studio Build Tools for the QuickJS and ring 
 ```
 cargo build --release
 copy target\release\postmini.exe bin\
-cargo build --release --features console --target-dir target-cli
+cargo build --release --no-default-features --features console --target-dir target-cli
 copy target-cli\release\postmini.exe bin\postmini-cli.exe
 ```
 Cross-compiling from Linux to Windows (mingw-w64): `cargo build --release --target x86_64-pc-windows-gnu --config 'target.x86_64-pc-windows-gnu.linker="x86_64-w64-mingw32-gcc"'`.
 Tests: `cargo test` (the `ws_echo` test is `--ignored` and needs a running WebSocket echo server).
 
 The release profile optimizes for size (`opt-level = "s"`); only the libraries that do real work on every request
-(QuickJS, serde_json, compression, hashing) stay at `opt-level = 3` - see `Cargo.toml`. The `console` feature
-doesn't compile the GUI module at all, so `postmini-cli` contains no egui, fonts or image decoders.
+(QuickJS, serde_json, compression, hashing) stay at `opt-level = 3` - see `Cargo.toml`. The CLI build
+(`--no-default-features --features console`) turns off the default `gui` feature, so neither the GUI module nor
+its dependencies (egui, eframe, fonts, image decoders, rfd) are compiled; `postmini-cli` contains none of them.
 
 ## Network layer - what makes it fast
 
