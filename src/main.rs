@@ -20,9 +20,9 @@ mod vars;
 mod ws;
 
 #[cfg(not(any(feature = "gui", feature = "console")))]
-compile_error!("build with the default `gui` feature, or with `--no-default-features --features console` for postmini-cli");
+compile_error!("build with the default `gui` feature, or build postmini-cli with `cargo cli` (= `cargo build --release --no-default-features --features console --target-dir target-cli`)");
 #[cfg(all(feature = "gui", feature = "console"))]
-compile_error!("the `console` build has no GUI: use `--no-default-features --features console`");
+compile_error!("postmini-cli is built with `cargo cli` (= `cargo build --release --no-default-features --features console --target-dir target-cli`); `--features console` alone would also compile the GUI dependencies");
 
 /// `--no-default-features --features console` builds postmini-cli: the collection runner only. The GUI module is not
 /// compiled in, so the toolkit, fonts and image decoders are left out of the executable.

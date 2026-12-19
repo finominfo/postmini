@@ -85,7 +85,7 @@ visible lines are laid out; JSON pretty-printing is streamed, without building a
 - History (by date, filtering, save to collection), multiple tabs (unsaved indicator, middle-click to close, tabs restored on restart)
 - Console: network log (request/response headers, body), script logs, errors
 - Cookie manager (per domain, add, delete), persistent cookie jar
-- WebSocket client (headers, sending messages, ping, message list with filtering, wss too)
+- WebSocket client (headers, sending text messages, ping, message list with filtering, wss too; received binary messages are shown as text, or as a hex preview if not UTF-8)
 - Local mock server from saved examples (`x-mock-response-name`, `x-mock-response-code`, path variables, delay, CORS, log)
 - Settings: timeout, SSL verification, redirects, max. response size, User-Agent, proxy (none / system: env + Windows Internet Settings / custom HTTP or SOCKS5, auth, bypass list), CA certificates, client certificates (PEM, per host), theme (dark/light), zoom, font size, working directory for relative file paths
 - Keyboard shortcuts: Ctrl+Enter send, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+T/N new tab, Ctrl+W close, Ctrl+Tab switch, Ctrl+O import, Ctrl+, settings, Ctrl+B sidebar, Ctrl+Alt+C console, Ctrl +/−/0 zoom
@@ -111,16 +111,40 @@ On Windows, natively (Rust + Visual Studio Build Tools for the QuickJS and ring 
 ```
 cargo build --release
 copy target\release\postmini.exe bin\
-cargo build --release --no-default-features --features console --target-dir target-cli
+
+cargo cli
 copy target-cli\release\postmini.exe bin\postmini-cli.exe
 ```
-Cross-compiling from Linux to Windows (mingw-w64): `cargo build --release --target x86_64-pc-windows-gnu --config 'target.x86_64-pc-windows-gnu.linker="x86_64-w64-mingw32-gcc"'`.
-Tests: `cargo test` (the `ws_echo` test is `--ignored` and needs a running WebSocket echo server).
+
+The two executables come from the same crate, selected by Cargo features:
+
+| Executable | Command | Features |
+|---|---|---|
+| `postmini.exe` (GUI + `run`) | `cargo build --release` | `gui` (on by default) |
+| `postmini-cli.exe` (runner only) | `cargo cli` | `console`, with the default `gui` turned off |
+
+- `cargo cli` is an alias defined in `.cargo/config.toml` for
+  `cargo build --release --no-default-features --features console --target-dir target-cli`.
+  It uses its own target directory, so the GUI and CLI builds don't rebuild each other's dependencies.
+- The GUI dependencies (eframe, egui, egui_extras, image, rfd) are optional and belong to the `gui` feature, so the CLI
+  build doesn't compile them at all; `postmini-cli` contains no GUI toolkit, fonts or image decoders.
+- Cargo features can only be added, never removed, so `--features console` on its own would still compile the GUI
+  dependencies. `src/main.rs` therefore stops the build with an error that points to `cargo cli`, both for this and for
+  a build with neither feature.
+- eframe is used with `default-features = false`; its `clipboard` feature must stay in the list. Without it egui falls
+  back to an app-internal clipboard: Ctrl+V only sees text copied inside postmini, and Copy never reaches Windows.
+
+Cross-compiling from Linux to Windows (mingw-w64):
+```
+cargo build --release --target x86_64-pc-windows-gnu --config 'target.x86_64-pc-windows-gnu.linker="x86_64-w64-mingw32-gcc"'
+cargo cli --target x86_64-pc-windows-gnu --config 'target.x86_64-pc-windows-gnu.linker="x86_64-w64-mingw32-gcc"'
+```
+
+Tests: `cargo test` (the `ws_echo` test is `--ignored` and needs a running WebSocket echo server; the `openapi` test
+reads `examples/petstore.yaml`). The CLI build is checked with `cargo check --no-default-features --features console`.
 
 The release profile optimizes for size (`opt-level = "s"`); only the libraries that do real work on every request
-(QuickJS, serde_json, compression, hashing) stay at `opt-level = 3` - see `Cargo.toml`. The CLI build
-(`--no-default-features --features console`) turns off the default `gui` feature, so neither the GUI module nor
-its dependencies (egui, eframe, fonts, image decoders, rfd) are compiled; `postmini-cli` contains none of them.
+(QuickJS, serde_json, compression, hashing) stay at `opt-level = 3` - see `Cargo.toml`.
 
 ## Network layer - what makes it fast
 
@@ -153,7 +177,7 @@ The "Expected failure" test fails on purpose.
 
 ```
 src/model.rs      Postman Collection v2.1 data model (preserves unknown fields)
-src/vars.rs       variable scopes, {{}} resolution, dynamic variables
+src/vars.rs       variable scopes, {{}} resolution, dynamic variables (a test checks that every one resolves)
 src/http.rs       custom HTTP/1.1 client (rustls, proxy, SOCKS5, redirects, cookies, gzip/deflate/br, timings)
 src/auth.rs       all auth methods + OAuth2 token retrieval
 src/prepare.rs    request preparation (body modes, multipart, default headers)
@@ -167,5 +191,7 @@ src/codegen.rs    code generation
 src/mock.rs       local mock server
 src/ws.rs         WebSocket client
 src/storage.rs    workspace storage
-src/ui/           egui interface
+src/main.rs       entry point: GUI, or the runner (`run ...` / `console` build)
+src/ui/           egui interface (only in the `gui` build)
+.cargo/config.toml  the `cargo cli` alias
 ```

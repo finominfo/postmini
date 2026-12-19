@@ -1,0 +1,4 @@
+[alias]
+# postmini-cli: the collection runner only, without the GUI and its dependencies
+#   cargo cli   ->   target-cli\release\postmini.exe
+cli = "build --release --no-default-features --features console --target-dir target-cli"
