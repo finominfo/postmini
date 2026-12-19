@@ -393,12 +393,11 @@ pub struct WsTab {
     pub compose: String,
     pub show_headers: bool,
     pub filter: String,
-    pub selected: Option<usize>,
 }
 
 impl WsTab {
     pub fn new() -> Self {
-        WsTab { name: String::new(), url: String::new(), headers: vec![], bulk: false, bulk_text: String::new(), conn: None, connected: false, connecting: false, messages: vec![], compose: String::new(), show_headers: false, filter: String::new(), selected: None }
+        WsTab { name: String::new(), url: String::new(), headers: vec![], bulk: false, bulk_text: String::new(), conn: None, connected: false, connecting: false, messages: vec![], compose: String::new(), show_headers: false, filter: String::new() }
     }
 }
 

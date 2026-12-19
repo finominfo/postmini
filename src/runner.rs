@@ -28,8 +28,6 @@ impl ConsoleEntry {
 
 #[derive(Clone, Debug, Default)]
 pub struct Execution {
-    pub name: String,
-    pub id: String,
     pub response: Option<HttpResponse>,
     pub error: Option<String>,
     pub tests: Vec<TestResult>,
@@ -133,7 +131,7 @@ pub struct IterInfo {
 
 /// Execute one request item through its full lifecycle.
 pub fn execute_item(item: &Item, loc: &Location, vars: &mut VarContext, settings: &Settings, jar: Option<CookieJar>, it: &IterInfo) -> Execution {
-    let mut ex = Execution { name: item.name.clone(), id: item.id().to_string(), ..Default::default() };
+    let mut ex = Execution::default();
     let Some(req0) = &item.request else {
         ex.error = Some("Item has no request".into());
         return ex;

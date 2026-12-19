@@ -35,9 +35,6 @@ impl Scope {
             self.vars.push((k.to_string(), v, true));
         }
     }
-    pub fn unset(&mut self, k: &str) {
-        self.vars.retain(|(key, _, _)| key != k);
-    }
     pub fn to_json(&self) -> Value {
         let mut m = Map::new();
         for (k, v, en) in &self.vars {
@@ -89,8 +86,6 @@ pub struct VarContext {
     pub env_name: String,
     pub collection: Scope,
     pub globals: Scope,
-    /// path variables of current request (`:id`)
-    pub path_vars: Scope,
 }
 
 impl VarContext {
@@ -266,18 +261,6 @@ fn rand_date(r: &mut impl Rng, from_days: i64, to_days: i64) -> String {
     d.format("%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)").to_string()
 }
 
-pub const DYNAMIC_NAMES: &[&str] = &[
-    "$guid", "$timestamp", "$isoTimestamp", "$randomInt", "$randomUUID", "$randomAlphaNumeric", "$randomBoolean", "$randomAbbreviation", "$randomIP", "$randomIPV6", "$randomMACAddress", "$randomPassword", "$randomLocale", "$randomUserAgent", "$randomProtocol", "$randomSemver",
-    "$randomFirstName", "$randomLastName", "$randomFullName", "$randomNamePrefix", "$randomNameSuffix", "$randomJobArea", "$randomJobDescriptor", "$randomJobTitle", "$randomJobType", "$randomPhoneNumber", "$randomPhoneNumberExt", "$randomCity", "$randomStreetName", "$randomStreetAddress", "$randomCountry", "$randomCountryCode", "$randomLatitude", "$randomLongitude",
-    "$randomColor", "$randomHexColor", "$randomDepartment", "$randomProductName", "$randomPrice", "$randomProductAdjective", "$randomProductMaterial", "$randomProduct", "$randomCompanyName", "$randomCompanySuffix", "$randomCatchPhrase", "$randomBs", "$randomCatchPhraseAdjective", "$randomCatchPhraseDescriptor", "$randomCatchPhraseNoun", "$randomBsAdjective", "$randomBsBuzz", "$randomBsNoun",
-    "$randomDatabaseColumn", "$randomDatabaseType", "$randomDatabaseCollation", "$randomDatabaseEngine", "$randomDateFuture", "$randomDatePast", "$randomDateRecent", "$randomWeekday", "$randomMonth",
-    "$randomDomainName", "$randomDomainSuffix", "$randomDomainWord", "$randomEmail", "$randomExampleEmail", "$randomUserName", "$randomUrl",
-    "$randomFileName", "$randomFileType", "$randomFileExt", "$randomCommonFileName", "$randomCommonFileType", "$randomCommonFileExt", "$randomFilePath", "$randomDirectoryPath", "$randomMimeType",
-    "$randomBankAccount", "$randomBankAccountName", "$randomCreditCardMask", "$randomBankAccountBic", "$randomBankAccountIban", "$randomTransactionType", "$randomCurrencyCode", "$randomCurrencyName", "$randomCurrencySymbol", "$randomBitcoin",
-    "$randomImageUrl", "$randomAvatarImage", "$randomAbstractImage", "$randomAnimalsImage", "$randomBusinessImage", "$randomCatsImage", "$randomCityImage", "$randomFoodImage", "$randomNightlifeImage", "$randomFashionImage", "$randomPeopleImage", "$randomNatureImage", "$randomSportsImage", "$randomTransportImage", "$randomImageDataUri",
-    "$randomNoun", "$randomVerb", "$randomIngverb", "$randomAdjective", "$randomWord", "$randomWords", "$randomPhrase", "$randomLoremWord", "$randomLoremWords", "$randomLoremSentence", "$randomLoremSentences", "$randomLoremParagraph", "$randomLoremParagraphs", "$randomLoremText", "$randomLoremSlug", "$randomLoremLines",
-];
-
 pub fn dynamic_variable(name: &str) -> Option<String> {
     let r = &mut rand::thread_rng();
     let alnum = |r: &mut rand::rngs::ThreadRng, n: usize| -> String { (0..n).map(|_| r.sample(rand::distributions::Alphanumeric) as char).collect::<String>().to_lowercase() };
@@ -398,6 +381,25 @@ pub fn dynamic_variable(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const DYNAMIC_NAMES: &[&str] = &[
+        "$guid", "$timestamp", "$isoTimestamp", "$randomInt", "$randomUUID", "$randomAlphaNumeric", "$randomBoolean", "$randomAbbreviation", "$randomIP", "$randomIPV6", "$randomMACAddress", "$randomPassword", "$randomLocale", "$randomUserAgent", "$randomProtocol", "$randomSemver",
+        "$randomFirstName", "$randomLastName", "$randomFullName", "$randomNamePrefix", "$randomNameSuffix", "$randomJobArea", "$randomJobDescriptor", "$randomJobTitle", "$randomJobType", "$randomPhoneNumber", "$randomPhoneNumberExt", "$randomCity", "$randomStreetName", "$randomStreetAddress", "$randomCountry", "$randomCountryCode", "$randomLatitude", "$randomLongitude",
+        "$randomColor", "$randomHexColor", "$randomDepartment", "$randomProductName", "$randomPrice", "$randomProductAdjective", "$randomProductMaterial", "$randomProduct", "$randomCompanyName", "$randomCompanySuffix", "$randomCatchPhrase", "$randomBs", "$randomCatchPhraseAdjective", "$randomCatchPhraseDescriptor", "$randomCatchPhraseNoun", "$randomBsAdjective", "$randomBsBuzz", "$randomBsNoun",
+        "$randomDatabaseColumn", "$randomDatabaseType", "$randomDatabaseCollation", "$randomDatabaseEngine", "$randomDateFuture", "$randomDatePast", "$randomDateRecent", "$randomWeekday", "$randomMonth",
+        "$randomDomainName", "$randomDomainSuffix", "$randomDomainWord", "$randomEmail", "$randomExampleEmail", "$randomUserName", "$randomUrl",
+        "$randomFileName", "$randomFileType", "$randomFileExt", "$randomCommonFileName", "$randomCommonFileType", "$randomCommonFileExt", "$randomFilePath", "$randomDirectoryPath", "$randomMimeType",
+        "$randomBankAccount", "$randomBankAccountName", "$randomCreditCardMask", "$randomBankAccountBic", "$randomBankAccountIban", "$randomTransactionType", "$randomCurrencyCode", "$randomCurrencyName", "$randomCurrencySymbol", "$randomBitcoin",
+        "$randomImageUrl", "$randomAvatarImage", "$randomAbstractImage", "$randomAnimalsImage", "$randomBusinessImage", "$randomCatsImage", "$randomCityImage", "$randomFoodImage", "$randomNightlifeImage", "$randomFashionImage", "$randomPeopleImage", "$randomNatureImage", "$randomSportsImage", "$randomTransportImage", "$randomImageDataUri",
+        "$randomNoun", "$randomVerb", "$randomIngverb", "$randomAdjective", "$randomWord", "$randomWords", "$randomPhrase", "$randomLoremWord", "$randomLoremWords", "$randomLoremSentence", "$randomLoremSentences", "$randomLoremParagraph", "$randomLoremParagraphs", "$randomLoremText", "$randomLoremSlug", "$randomLoremLines",
+];
+
+    /// Every documented Postman dynamic variable must resolve to something.
+    #[test]
+    fn all_dynamic_variables_resolve() {
+        for n in DYNAMIC_NAMES {
+            assert!(dynamic_variable(n).is_some(), "{n} is not implemented");
+        }
+    }
     #[test]
     fn nested() {
         let mut c = VarContext::default();

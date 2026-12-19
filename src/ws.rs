@@ -11,7 +11,6 @@ use crate::settings::Settings;
 
 pub enum WsCmd {
     Text(String),
-    Binary(Vec<u8>),
     Ping,
     Close,
 }
@@ -19,7 +18,7 @@ pub enum WsCmd {
 #[derive(Clone, Debug)]
 pub enum WsEvent {
     Connected(Vec<(String, String)>),
-    Message { text: String, incoming: bool, binary: bool, time: String },
+    Message { text: String, incoming: bool, time: String },
     Error(String),
     Closed(String),
 }
@@ -78,14 +77,7 @@ pub fn connect(url: &str, headers: Vec<(String, String)>, settings: &Settings, r
                     if let Err(e) = sock.send(Message::text(t.clone())) {
                         return send(WsEvent::Error(e.to_string()));
                     }
-                    send(WsEvent::Message { text: t, incoming: false, binary: false, time: now() });
-                }
-                Ok(WsCmd::Binary(b)) => {
-                    let n = b.len();
-                    if let Err(e) = sock.send(Message::binary(b)) {
-                        return send(WsEvent::Error(e.to_string()));
-                    }
-                    send(WsEvent::Message { text: format!("<binary {n} bytes>"), incoming: false, binary: true, time: now() });
+                    send(WsEvent::Message { text: t, incoming: false, time: now() });
                 }
                 Ok(WsCmd::Ping) => {
                     let _ = sock.send(Message::Ping(Vec::new().into()));
@@ -98,13 +90,13 @@ pub fn connect(url: &str, headers: Vec<(String, String)>, settings: &Settings, r
                 Err(TryRecvError::Empty) => {}
             }
             match sock.read() {
-                Ok(Message::Text(t)) => send(WsEvent::Message { text: t.to_string(), incoming: true, binary: false, time: now() }),
+                Ok(Message::Text(t)) => send(WsEvent::Message { text: t.to_string(), incoming: true, time: now() }),
                 Ok(Message::Binary(b)) => {
                     let text = match std::str::from_utf8(&b) {
                         Ok(s) => s.to_string(),
                         Err(_) => format!("<binary {} bytes> {}", b.len(), hex::encode(&b[..b.len().min(64)])),
                     };
-                    send(WsEvent::Message { text, incoming: true, binary: true, time: now() })
+                    send(WsEvent::Message { text, incoming: true, time: now() })
                 }
                 Ok(Message::Close(f)) => {
                     let reason = f.map(|f| format!("{} {}", u16::from(f.code), f.reason)).unwrap_or_default();

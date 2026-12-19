@@ -535,7 +535,6 @@ pub struct TokenResult {
     pub token_type: String,
     pub refresh_token: String,
     pub expires_in: Option<i64>,
-    pub raw: Value,
 }
 
 fn pkce_challenge(verifier: &str) -> String {
@@ -597,7 +596,6 @@ fn token_request(auth: &Auth, params: Vec<(String, String)>, opts: &crate::http:
         token_type: raw.get("token_type").map(crate::model::value_to_string).unwrap_or_else(|| "Bearer".into()),
         refresh_token: raw.get("refresh_token").map(crate::model::value_to_string).unwrap_or_default(),
         expires_in: raw.get("expires_in").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
-        raw,
     })
 }
 
@@ -706,7 +704,7 @@ pub fn oauth2_get_token(auth: &Auth, opts: &crate::http::HttpOptions) -> Result<
                 if t.is_empty() {
                     return Err("No access_token returned".into());
                 }
-                return Ok(TokenResult { access_token: t, token_type: get("token_type"), refresh_token: String::new(), expires_in: get("expires_in").parse().ok(), raw: Value::Null });
+                return Ok(TokenResult { access_token: t, token_type: get("token_type"), refresh_token: String::new(), expires_in: get("expires_in").parse().ok() });
             }
             let code = get("code");
             if code.is_empty() {

@@ -128,9 +128,6 @@ impl ReqTab {
             split: 0.5,
         }
     }
-    pub fn req(&mut self) -> &mut Request {
-        self.item.request.get_or_insert_with(Request::default)
-    }
 }
 
 pub enum TabKind {

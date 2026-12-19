@@ -871,21 +871,6 @@ impl Collection {
         }
         self.auth.clone().filter(|a| a.kind != "inherit")
     }
-    /// Pre-request / test scripts from collection, folders, request (in execution order)
-    pub fn scripts(&self, path: &[usize], listen: &str) -> Vec<(String, String)> {
-        let mut out = vec![];
-        let s = get_script(&self.event, listen);
-        if !s.trim().is_empty() {
-            out.push((format!("{} (collection)", self.info.name), s));
-        }
-        for it in self.chain(path) {
-            let s = get_script(&it.event, listen);
-            if !s.trim().is_empty() {
-                out.push((it.name.clone(), s));
-            }
-        }
-        out
-    }
     /// Merged protocolProfileBehavior
     pub fn behavior(&self, path: &[usize]) -> Map<String, Value> {
         let mut m = self.protocol_profile_behavior.clone().unwrap_or_default();
