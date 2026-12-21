@@ -629,7 +629,9 @@ pub fn pretty_xml(s: &str) -> String {
     let mut text_buf = String::new();
     while !rest.is_empty() {
         if rest.starts_with('<') {
-            let end = rest.find('>').map(|e| e + 1).unwrap_or(rest.len());
+            // comments and CDATA may contain >
+            let close = if rest.starts_with("<!--") { "-->" } else if rest.starts_with("<![CDATA[") { "]]>" } else { ">" };
+            let end = rest.find(close).map(|e| e + close.len()).unwrap_or(rest.len());
             let tag = &rest[..end];
             let t = text_buf.trim();
             let closing = tag.starts_with("</");
@@ -707,5 +709,12 @@ mod tests {
         let s = format!("{}{}", "[".repeat(n), "]".repeat(n));
         assert!(super::pretty_json(&s).unwrap().len() < 100 * 2 * n);
         assert!(super::pretty_xml(&"<p>".repeat(n)).len() < 400 * n);
+    }
+
+    #[test]
+    fn beautify_keeps_cdata_and_comments() {
+        let s = "<a><![CDATA[x > y < z]]></a>";
+        assert!(super::pretty_xml(s).contains("<![CDATA[x > y < z]]>"), "{}", super::pretty_xml(s));
+        assert!(super::pretty_xml("<a><!-- <b> > --><c>1</c></a>").contains("<!-- <b> > -->"));
     }
 }
