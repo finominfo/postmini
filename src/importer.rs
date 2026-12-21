@@ -93,6 +93,8 @@ fn tokenize(cmd: &str) -> Vec<String> {
                     i += 1;
                 }
             }
+            // a line continuation whose line break became a space (pasted into a single line field)
+            '\\' if !has && chars.get(i + 1) == Some(&' ') => i += 1,
             '\\' if i + 1 < chars.len() => {
                 has = true;
                 i += 1;
@@ -737,6 +739,15 @@ mod tests {
         assert_eq!(r.method, "HEAD");
         assert_eq!(parse_curl("curl -sXDELETE http://h/").unwrap().method, "DELETE");
         assert_eq!(parse_curl("curl -sSo /dev/null http://h/").unwrap().url.raw, "http://h/");
+    }
+
+    /// egui's single line edits replace the pasted line breaks by spaces
+    #[test]
+    fn curl_pasted_into_a_single_line_field() {
+        let cmd = "curl --location \\\r\n--request POST \\\n'https://x.com/a' \\\n  --header 'X-A: 1'";
+        let r = parse_curl(&cmd.replace(['\r', '\n'], " ")).unwrap();
+        assert_eq!((r.url.raw.as_str(), r.method.as_str(), r.header.len()), ("https://x.com/a", "POST", 1));
+        assert_eq!(parse_curl("curl http://h/a\\ b").unwrap().url.raw, "http://h/a b");
     }
 }
 
