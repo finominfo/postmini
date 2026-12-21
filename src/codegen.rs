@@ -47,9 +47,9 @@ pub fn input_for(r: &Request, auth: Option<&crate::model::Auth>, vars: &VarConte
     let body = match structured.as_str() {
         "formdata" => {
             let b = r.body.as_ref().unwrap();
-            CodeBody::Multipart(b.formdata.iter().filter(|k| !k.disabled && !k.key.is_empty()).map(|k| if k.is_file() { (vars.resolve(&k.key), k.src_path(), true) } else { (vars.resolve(&k.key), vars.resolve(&k.value), false) }).collect())
+            CodeBody::Multipart(b.formdata.iter().filter(|k| !k.disabled && !k.key.is_empty()).map(|k| if k.is_file() { (vars.resolve(&k.key), vars.resolve(&k.src_path()), true) } else { (vars.resolve(&k.key), vars.resolve(&k.value), false) }).collect())
         }
-        "file" => CodeBody::File(r.body.as_ref().unwrap().file_src()),
+        "file" => CodeBody::File(vars.resolve(&r.body.as_ref().unwrap().file_src())),
         "urlencoded" if !p.req.body.is_empty() => CodeBody::UrlEncoded(p.form.clone()),
         _ if !p.req.body.is_empty() => CodeBody::Raw(String::from_utf8_lossy(&p.req.body).into_owned()),
         _ => CodeBody::None,

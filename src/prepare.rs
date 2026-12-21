@@ -179,7 +179,7 @@ pub fn prepare(r: &Request, auth_def: Option<&Auth>, vars: &VarContext, behavior
                                 if i > 0 {
                                     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
                                 }
-                                let path = resolve_file_path(p, settings);
+                                let path = resolve_file_path(&vars.resolve(p), settings);
                                 let data = std::fs::read(&path).map_err(|e| format!("Cannot read form-data file {}: {e}", path.display()))?;
                                 let fname = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                                 let ct = kv.content_type.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| mime_for_path(&fname).to_string());
@@ -205,7 +205,7 @@ pub fn prepare(r: &Request, auth_def: Option<&Auth>, vars: &VarContext, behavior
                     headers.push(("Content-Type".into(), format!("multipart/form-data; boundary={boundary}")));
                 }
                 "file" => {
-                    let src = b.file_src();
+                    let src = vars.resolve(&b.file_src());
                     if !src.is_empty() {
                         let path = resolve_file_path(&src, settings);
                         body = std::fs::read(&path).map_err(|e| format!("Cannot read binary body file {}: {e}", path.display()))?;
@@ -279,4 +279,21 @@ pub fn send(p: &Prepared) -> Result<HttpResponse, String> {
         }
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn file_paths_are_resolved() {
+        let f = std::env::temp_dir().join(format!("postmini-test-{}", crate::model::new_id()));
+        std::fs::write(&f, "content").unwrap();
+        let mut vars = VarContext::default();
+        vars.globals.set("file", Value::String(f.to_string_lossy().into_owned()));
+        for body in [r#"{"mode":"formdata","formdata":[{"key":"f","type":"file","src":"{{file}}"}]}"#, r#"{"mode":"file","file":{"src":"{{file}}"}}"#] {
+            let r = Request { method: "POST".into(), url: crate::model::Url::from_raw("http://h/"), body: serde_json::from_str(body).unwrap(), ..Default::default() };
+            let p = prepare(&r, None, &vars, &Map::new(), &Settings::default(), None).map_err(|e| panic!("{e}")).unwrap();
+            assert!(String::from_utf8_lossy(&p.req.body).contains("content"));
+        }
+    }
 }
