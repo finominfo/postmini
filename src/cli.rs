@@ -44,12 +44,22 @@ RUN OPTIONS:
   -v, --version                    show version
 "#;
 
+/// Test cases in the JUnit report: the tests, plus one for the request itself if it failed or has no tests
+fn case_count(r: &runner::ItemResult) -> usize {
+    r.tests.len() + usize::from(r.tests.is_empty() || r.error.is_some())
+}
+
 fn read(path: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("Cannot read {path}: {e}"))
 }
 
+/// Drop the characters XML 1.0 does not allow at all, not even escaped (e.g. terminal colors in a message)
+fn xml_chars(s: &str) -> String {
+    s.chars().filter(|c| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..)).collect()
+}
+
 fn xml_esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    xml_chars(s).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 pub fn main(args: Vec<String>) -> i32 {
@@ -301,12 +311,12 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
     if let Some(p) = junit_export {
         let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        let tests: usize = summary.results.iter().map(|r| r.tests.len().max(1)).sum();
+        let tests: usize = summary.results.iter().map(case_count).sum();
         x.push_str(&format!("<testsuites name=\"{}\" tests=\"{}\" time=\"{:.3}\">\n", xml_esc(&coll.info.name), tests, summary.total_time_ms / 1000.0));
         for r in &summary.results {
-            let failures = r.tests.iter().filter(|t| !t.passed && !t.skipped).count() + usize::from(r.error.is_some() && r.tests.is_empty());
-            x.push_str(&format!("  <testsuite name=\"{}\" id=\"{}\" tests=\"{}\" failures=\"{}\" errors=\"0\" time=\"{:.3}\">\n", xml_esc(&r.name), xml_esc(&r.id), r.tests.len().max(1), failures, r.time_ms / 1000.0));
-            if r.tests.is_empty() {
+            let failures = r.tests.iter().filter(|t| !t.passed && !t.skipped).count() + usize::from(r.error.is_some());
+            x.push_str(&format!("  <testsuite name=\"{}\" id=\"{}\" tests=\"{}\" failures=\"{}\" errors=\"0\" time=\"{:.3}\">\n", xml_esc(&r.name), xml_esc(&r.id), case_count(r), failures, r.time_ms / 1000.0));
+            if r.tests.is_empty() || r.error.is_some() {
                 x.push_str(&format!("    <testcase name=\"{}\" classname=\"{}\" time=\"{:.3}\">", xml_esc(&format!("{} {}", r.method, r.url)), xml_esc(&coll.info.name), r.time_ms / 1000.0));
                 if let Some(e) = &r.error {
                     x.push_str(&format!("<failure type=\"Error\" message=\"{}\"/>", xml_esc(e)));
@@ -318,7 +328,7 @@ fn run(args: &[String]) -> Result<i32, String> {
                 if t.skipped {
                     x.push_str("<skipped/>");
                 } else if !t.passed {
-                    x.push_str(&format!("<failure type=\"AssertionFailure\" message=\"{}\"><![CDATA[{}]]></failure>", xml_esc(t.error.as_deref().unwrap_or("")), t.error.as_deref().unwrap_or("")));
+                    x.push_str(&format!("<failure type=\"AssertionFailure\" message=\"{}\"><![CDATA[{}]]></failure>", xml_esc(t.error.as_deref().unwrap_or("")), xml_chars(t.error.as_deref().unwrap_or("")).replace("]]>", "]]]]><![CDATA[>")));
                 }
                 x.push_str("</testcase>\n");
             }
@@ -362,5 +372,19 @@ mod tests {
             let (code, junit) = cli(&failing(""), &["-x", o, "5s"]);
             assert_eq!((code, junit.as_str()), (1, ""), "{o}");
         }
+    }
+
+    #[test]
+    fn junit_reports_errors_next_to_passed_tests() {
+        let (_, x) = cli(&failing("pm.test('fine', function () {});"), &[]);
+        assert!(x.contains("name=\"fine\"") && x.contains("<failure type=\"Error\""), "{x}");
+        assert!(x.contains("failures=\"1\""), "{x}");
+    }
+    #[test]
+    fn junit_is_well_formed() {
+        let (_, x) = cli(&failing("pm.test('t \\u0001', function () { throw new Error('a ]]> b \\u001b[0m'); });"), &[]);
+        assert!(!x.chars().any(|c| (c as u32) < 32 && c != '\n'), "{x:?}");
+        let cdata = x.split("<![CDATA[").nth(1).unwrap();
+        assert!(!cdata.split("</failure>").next().unwrap().trim_end_matches("]]>").contains("]]> b"), "{x}");
     }
 }
