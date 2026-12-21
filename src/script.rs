@@ -254,6 +254,7 @@ impl Engine {
         let e2 = env.clone();
         let e3 = env.clone();
         let d3 = deadline.clone();
+        let d4 = deadline.clone();
         ctx.with(|ctx| -> Result<(), String> {
             let g = ctx.globals();
             let m = |e: rquickjs::Error| e.to_string();
@@ -271,10 +272,12 @@ impl Engine {
             g.set(
                 "__send",
                 Function::new(ctx.clone(), move |def: String| -> String {
-                    let (s, j) = {
+                    let (mut s, j) = {
                         let e = e2.borrow();
                         (e.settings.clone(), e.jar.clone())
                     };
+                    let left = d4.load(Ordering::Relaxed).saturating_sub(epoch.elapsed().as_millis() as u64).max(1);
+                    s.timeout_ms = if s.timeout_ms == 0 { left } else { s.timeout_ms.min(left) };
                     native_send(&def, &s, j)
                 })
                 .map_err(m)?,
@@ -513,5 +516,28 @@ mod tests {
         jar.lock().unwrap().parse("a=1", &url::Url::parse("http://example.com/foo/bar").unwrap()).unwrap();
         native_jar("unset", r#"{"url":"http://example.com/foo/x","name":"a"}"#, &Some(jar.clone()));
         assert!(crate::http::list_cookies(&jar).is_empty());
+    }
+
+    /// A server that accepts the connection and never answers.
+    fn silent_server() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let held: Vec<_> = l.incoming().collect();
+            drop(held);
+        });
+        port
+    }
+    #[test]
+    fn send_request_is_bound_by_the_script_timeout() {
+        let port = silent_server();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let settings = Settings { script_timeout_ms: 500, proxy_mode: "none".into(), ..Default::default() };
+            let code = format!("pm.sendRequest('http://127.0.0.1:{port}/', function () {{}});");
+            let r = run(ScriptRun { event: "test", scripts: &[("t".into(), code)], request: json!({}), response: None, cookies: json!([]), info: json!({}), settings: &settings, jar: None }, &mut VarContext::default());
+            let _ = tx.send(r.errors.len());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).expect("sendRequest still blocks") > 0);
     }
 }
