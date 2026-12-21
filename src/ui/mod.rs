@@ -11,7 +11,7 @@ mod tabs;
 mod widgets;
 
 use std::collections::HashSet;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
@@ -603,19 +603,32 @@ impl App {
 
     fn poll(&mut self) {
         let mut finished: Vec<(usize, SendResult)> = vec![];
+        let mut died = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if let TabKind::Ws(w) = &mut t.kind {
                 w.poll();
             }
             if let TabKind::Request(r) = &mut t.kind {
                 if let Some((rx, _)) = &r.inflight {
-                    if let Ok(res) = rx.try_recv() {
-                        r.inflight = None;
-                        finished.push((i, res));
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            r.inflight = None;
+                            finished.push((i, res));
+                        }
+                        // the thread ended without a result
+                        Err(TryRecvError::Disconnected) => {
+                            r.inflight = None;
+                            died = true;
+                        }
+                        Err(TryRecvError::Empty) => {}
                     }
                 }
                 if let Some(rx) = &r.oauth_busy {
-                    if let Ok(res) = rx.try_recv() {
+                    let res = match rx.try_recv() {
+                        Err(TryRecvError::Disconnected) => Some(Err("internal error, please report it".into())),
+                        r => r.ok(),
+                    };
+                    if let Some(res) = res {
                         r.oauth_busy = None;
                         match res {
                             Ok(tok) => {
@@ -636,6 +649,9 @@ impl App {
                     }
                 }
             }
+        }
+        if died {
+            self.error("Internal error while sending the request");
         }
         for (i, res) in finished {
             self.finish_send(i, res);
@@ -1849,5 +1865,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         app.handle(Action::Cancel(id), &ctx);
         rx.recv_timeout(Duration::from_secs(5)).expect("the request is still running in the background");
+    }
+
+    #[test]
+    fn vanished_worker_does_not_leave_a_spinner() {
+        let (mut app, ctx) = test_app();
+        if let TabKind::Request(r) = &mut app.tabs[0].kind {
+            r.inflight = Some((std::sync::mpsc::channel().1, Instant::now()));
+            r.oauth_busy = Some(std::sync::mpsc::channel().1);
+        }
+        frame(&mut app, &ctx, 1280.0, 800.0);
+        assert!(matches!(&app.tabs[0].kind, TabKind::Request(r) if r.inflight.is_none() && r.oauth_busy.is_none()));
     }
 }
