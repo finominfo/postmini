@@ -208,7 +208,8 @@ pub fn parse_url(raw: &str, encode: bool) -> Result<ParsedUrl, String> {
     if raw.is_empty() {
         return Err("URL is empty".into());
     }
-    let (scheme, rest) = match raw.find("://") {
+    // "://" after the first / ? or # belongs to the path or query (localhost/login?next=https://...)
+    let (scheme, rest) = match raw.find("://").filter(|i| !raw[..*i].contains(['/', '?', '#'])) {
         Some(i) => (raw[..i].to_lowercase(), &raw[i + 3..]),
         None => ("http".to_string(), raw),
     };
@@ -254,7 +255,8 @@ pub fn parse_url(raw: &str, encode: bool) -> Result<ParsedUrl, String> {
     if host.contains("{{") {
         return Err(format!("Unresolved variable in host: {host}"));
     }
-    Ok(ParsedUrl { scheme, userinfo, host: host.to_lowercase(), port, port_explicit: explicit, target: if encode { encode_target(&target) } else { escape_control(&target) } })
+    let host = if host.is_ascii() { host.to_lowercase() } else { url::Host::parse(&host).map_err(|e| format!("Invalid host {host}: {e}"))?.to_string() };
+    Ok(ParsedUrl { scheme, userinfo, host, port, port_explicit: explicit, target: if encode { encode_target(&target) } else { escape_control(&target) } })
 }
 
 /// Even without URL encoding a line break must not end the request line: it could inject headers.
@@ -1637,5 +1639,12 @@ mod tests {
         set(&jar);
         clear_cookies(&jar, Some("example.com"));
         assert!(list_cookies(&jar).is_empty());
+    }
+
+    #[test]
+    fn schemeless_and_international_urls() {
+        let u = parse_url("localhost:3000/cb?next=https://a.com/x", true).unwrap();
+        assert_eq!((u.scheme.as_str(), u.host.as_str(), u.target.as_str()), ("http", "localhost", "/cb?next=https://a.com/x"));
+        assert_eq!(parse_url("https://münchen.example/ő", true).unwrap().host, "xn--mnchen-3ya.example");
     }
 }
