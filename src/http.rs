@@ -5,6 +5,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -435,9 +436,21 @@ impl Write for Stream {
     }
 }
 
+thread_local! {
+    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Requests made on this thread (also those of scripts) end with an error soon after `flag` is set.
+pub fn set_cancel_flag(flag: Option<Arc<AtomicBool>>) {
+    CANCEL.with(|c| *c.borrow_mut() = flag);
+}
+
 struct Deadline(Option<Instant>);
 impl Deadline {
     fn remaining(&self) -> Result<Option<Duration>, String> {
+        if CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed))) {
+            return Err("Request cancelled".into());
+        }
         match self.0 {
             None => Ok(None),
             Some(d) => {
@@ -1409,7 +1422,7 @@ pub fn clear_cookies(jar: &CookieJar, domain: Option<&str>) {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     /// Minimal server: `handler(request_no_on_this_connection, request_head)` returns the raw
     /// response, or None to close the connection without answering.

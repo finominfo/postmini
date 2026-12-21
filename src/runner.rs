@@ -405,6 +405,7 @@ pub enum RunEvent {
 /// Runs a collection. `vars` holds environment/globals/collection scopes at start.
 pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions, settings: &Settings, jar: Option<CookieJar>, cancel: Arc<AtomicBool>, mut cb: impl FnMut(RunEvent)) -> RunSummary {
     let start = std::time::Instant::now();
+    crate::http::set_cancel_flag(Some(cancel.clone()));
     let all: Vec<(Vec<usize>, &Item)> = coll
         .requests()
         .into_iter()
@@ -496,6 +497,7 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
             }
         }
     }
+    crate::http::set_cancel_flag(None);
     summary.total_time_ms = start.elapsed().as_secs_f64() * 1000.0;
     summary.avg_response_ms = if responses > 0 { total_resp / responses as f64 } else { 0.0 };
     cb(RunEvent::Done(summary.clone(), vars));

@@ -84,6 +84,15 @@ impl Drop for PreviewImage {
     }
 }
 
+/// Stops the background work of a request when it is cancelled or its tab is closed.
+pub struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct ReqTab {
     pub item: Item,
     pub origin: Option<(String, String)>,
@@ -94,6 +103,7 @@ pub struct ReqTab {
     pub bulk_text: String,
     pub show_auto_headers: bool,
     pub inflight: Option<(Receiver<SendResult>, Instant)>,
+    pub cancel: Option<CancelOnDrop>,
     pub result: Option<SendResult>,
     pub body_view: BodyView,
     pub resp_index: Option<widgets::TextIndex>,
@@ -117,6 +127,7 @@ impl ReqTab {
             bulk_text: String::new(),
             show_auto_headers: false,
             inflight: None,
+            cancel: None,
             result: None,
             body_view: BodyView::Pretty,
             resp_index: None,
@@ -569,9 +580,12 @@ impl App {
         let env_id = self.active_env.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx2 = ctx.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel.clone();
         std::thread::Builder::new()
             .name("send".into())
             .spawn(move || {
+                crate::http::set_cancel_flag(Some(flag));
                 let mut v = vars.clone();
                 let loc = crate::runner::Location { collection: coll.as_ref(), path };
                 let exec = crate::runner::execute_item(&item, &loc, &mut v, &settings, Some(jar), &crate::runner::IterInfo { iteration: 0, count: 1 });
@@ -583,6 +597,7 @@ impl App {
             .ok();
         if let TabKind::Request(r) = &mut self.tabs[i].kind {
             r.inflight = Some((rx, Instant::now()));
+            r.cancel = Some(CancelOnDrop(cancel));
         }
     }
 
@@ -972,6 +987,7 @@ impl App {
                 if let Some(i) = self.tab_index(id) {
                     if let TabKind::Request(r) = &mut self.tabs[i].kind {
                         r.inflight = None;
+                        r.cancel = None;
                     }
                 }
             }
@@ -1809,5 +1825,29 @@ mod tests {
             app.finish_send(0, r);
         }
         assert!(app.console.iter().map(|c| c.text.len()).sum::<usize>() < 10_000_000);
+    }
+
+    #[test]
+    fn cancel_stops_an_endless_response() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = l.accept().unwrap().0;
+            let _ = s.read(&mut [0u8; 4096]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            while s.write_all(&[b'a'; 1024]).is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = tx.send(());
+        });
+        let (mut app, ctx) = test_app();
+        app.settings.proxy_mode = "none".into();
+        let id = app.new_request_tab(Item::new_request("r", Request { url: crate::model::Url::from_raw(&format!("http://127.0.0.1:{port}/")), ..Default::default() }), None);
+        app.send(id, &ctx);
+        std::thread::sleep(Duration::from_millis(300));
+        app.handle(Action::Cancel(id), &ctx);
+        rx.recv_timeout(Duration::from_secs(5)).expect("the request is still running in the background");
     }
 }
