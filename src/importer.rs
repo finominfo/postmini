@@ -469,10 +469,28 @@ fn resolve_ref<'a>(root: &'a Value, v: &'a Value) -> &'a Value {
 }
 
 fn sample_from_schema(root: &Value, s: &Value, depth: usize) -> Value {
-    let s = resolve_ref(root, s);
-    if depth > 8 {
+    schema_sample(root, s, depth, &mut Vec::new(), &mut 2_000)
+}
+
+/// `refs` are the references being expanded: one that refers to itself is not followed again,
+/// otherwise a few self references per schema already give billions of values. `left` limits the
+/// number of values for schemas that refer to each other in many ways.
+fn schema_sample<'a>(root: &'a Value, s: &'a Value, depth: usize, refs: &mut Vec<&'a str>, left: &mut usize) -> Value {
+    let Some(r) = s.get("$ref").and_then(|r| r.as_str()) else { return schema_value(root, s, depth, refs, left) };
+    if refs.contains(&r) {
         return Value::Null;
     }
+    refs.push(r);
+    let v = schema_value(root, resolve_ref(root, s), depth, refs, left);
+    refs.pop();
+    v
+}
+
+fn schema_value<'a>(root: &'a Value, s: &'a Value, depth: usize, refs: &mut Vec<&'a str>, left: &mut usize) -> Value {
+    if depth > 8 || *left == 0 {
+        return Value::Null;
+    }
+    *left -= 1;
     if let Some(e) = s.get("example") {
         return e.clone();
     }
@@ -486,7 +504,7 @@ fn sample_from_schema(root: &Value, s: &Value, depth: usize) -> Value {
         if let Some(list) = s.get(k).and_then(|a| a.as_array()) {
             let mut m = Map::new();
             for sub in list {
-                if let Value::Object(o) = sample_from_schema(root, sub, depth + 1) {
+                if let Value::Object(o) = schema_sample(root, sub, depth + 1, refs, left) {
                     m.extend(o);
                 }
             }
@@ -495,7 +513,7 @@ fn sample_from_schema(root: &Value, s: &Value, depth: usize) -> Value {
     }
     for k in ["oneOf", "anyOf"] {
         if let Some(first) = s.get(k).and_then(|a| a.as_array()).and_then(|a| a.first()) {
-            return sample_from_schema(root, first, depth + 1);
+            return schema_sample(root, first, depth + 1, refs, left);
         }
     }
     let ty = s.get("type").and_then(|t| t.as_str()).unwrap_or(if s.get("properties").is_some() { "object" } else { "string" });
@@ -504,12 +522,12 @@ fn sample_from_schema(root: &Value, s: &Value, depth: usize) -> Value {
             let mut m = Map::new();
             if let Some(props) = s.get("properties").and_then(|p| p.as_object()) {
                 for (k, v) in props {
-                    m.insert(k.clone(), sample_from_schema(root, v, depth + 1));
+                    m.insert(k.clone(), schema_sample(root, v, depth + 1, refs, left));
                 }
             }
             Value::Object(m)
         }
-        "array" => Value::Array(vec![s.get("items").map(|i| sample_from_schema(root, i, depth + 1)).unwrap_or(Value::Null)]),
+        "array" => Value::Array(vec![s.get("items").map(|i| schema_sample(root, i, depth + 1, refs, left)).unwrap_or(Value::Null)]),
         "integer" => json!(0),
         "number" => json!(0.0),
         "boolean" => json!(true),
@@ -801,6 +819,29 @@ mod tests {
     fn curl_options_in_any_order() {
         assert_eq!(parse_curl("curl --digest -u a:b http://h/").unwrap().auth.unwrap().kind, "digest");
         assert_eq!(parse_curl("curl --form-string 'a=<b' http://h/").unwrap().body.unwrap().formdata[0].value, "<b");
+    }
+
+    /// Schemas that refer to themselves in several places grow exponentially when expanded naively.
+    #[test]
+    fn recursive_openapi_schema() {
+        let props: Map<String, Value> = (0..12).map(|i| (format!("p{i}"), json!({"$ref": "#/components/schemas/N"}))).collect();
+        let doc = json!({"openapi": "3.0.0", "info": {"title": "t"}, "components": {"schemas": {"N": {"type": "object", "properties": props}}},
+            "paths": {"/a": {"post": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/N"}}}}}}}});
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let c = import_openapi(&doc).unwrap();
+            let _ = tx.send(c.requests()[0].1.request.as_ref().unwrap().body.as_ref().unwrap().raw.as_ref().unwrap().len());
+        });
+        let n = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("import does not finish");
+        assert!(n < 1_000_000, "{n}");
+    }
+
+    #[test]
+    fn mutually_recursive_openapi_schemas() {
+        let props: Map<String, Value> = (0..20).map(|i| (format!("p{i}"), json!({"$ref": format!("#/s/{i}")}))).collect();
+        let all: Map<String, Value> = (0..20).map(|i| (i.to_string(), json!({ "properties": props }))).collect();
+        let v = sample_from_schema(&json!({ "s": all }), &json!({"$ref": "#/s/0"}), 0);
+        assert!(v.to_string().len() < 2_000_000);
     }
 }
 
