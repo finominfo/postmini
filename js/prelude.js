@@ -218,8 +218,17 @@ globalThis.__setup = function (G) {
   function toStr(v) { if (v === null || v === undefined) return ''; if (typeof v === 'object') return JSON.stringify(v); return String(v); }
   function replaceIn(s, ls) {
     if (typeof s !== 'string') {
-      if (s && typeof s === 'object') return JSON.parse(replaceIn(JSON.stringify(s), ls));
-      return s;
+      if (!s || typeof s !== 'object') return s;
+      // replace inside the strings, not in the JSON text: a value may contain quotes or line breaks
+      var walk = function (x) {
+        if (typeof x === 'string') return replaceIn(x, ls);
+        if (Array.isArray(x)) return x.map(walk);
+        if (!x || typeof x !== 'object') return x;
+        var o = {};
+        Object.keys(x).forEach(function (k) { o[replaceIn(k, ls)] = walk(x[k]); });
+        return o;
+      };
+      return walk(JSON.parse(JSON.stringify(s)));
     }
     for (var n = 0; n < 19; n++) {
       var replaced = false;

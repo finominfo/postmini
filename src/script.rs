@@ -540,4 +540,45 @@ mod tests {
         });
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("sendRequest still blocks") > 0);
     }
+
+    /// Echo server: answers every request with the request body.
+    fn echo_server() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Read, Write};
+            for s in l.incoming().flatten() {
+                let mut rd = std::io::BufReader::new(s);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if rd.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut b = vec![0u8; len];
+                let _ = rd.read_exact(&mut b);
+                let mut s = rd.into_inner();
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                let _ = s.write_all(&b);
+            }
+        });
+        port
+    }
+    fn send_and_get(req_js: &str, vars: &mut VarContext) -> String {
+        let port = echo_server();
+        let code = format!("const r = await pm.sendRequest({}); pm.variables.set('out', r.text());", req_js.replace("URL", &format!("'http://127.0.0.1:{port}/'")));
+        let r = run_script(&code, vars);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        vars.lookup("out").unwrap_or_default()
+    }
+    #[test]
+    fn send_request_resolves_values_with_quotes() {
+        let mut v = VarContext::default();
+        v.globals.set("payload", Value::String("{\"a\": \"x\ny\\\\z\"}".into()));
+        assert_eq!(send_and_get("{ url: URL, method: 'POST', body: { mode: 'raw', raw: '{{payload}}' } }", &mut v), "{\"a\": \"x\ny\\\\z\"}");
+    }
 }
