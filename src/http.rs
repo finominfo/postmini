@@ -398,16 +398,58 @@ pub fn tls_config(opts: &HttpOptions, host: &str, port: u16, alpn_http1: bool) -
 
 // ------------------------------------------------------------------ streams
 
+/// A connection whose reads end when the request is cancelled. On Unix `Cancel` wakes a blocked read
+/// by shutting the connection down; Windows does not promise that, so there the read waits in steps.
+pub struct Sock(TcpStream);
+
+impl Read for Sock {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        if current_cancel().is_some() {
+            wait_readable(&self.0)?;
+        }
+        self.0.read(buf)
+    }
+}
+impl Write for Sock {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(windows)]
+fn wait_readable(s: &TcpStream) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
+    let end = s.read_timeout()?.map(|t| Instant::now() + t);
+    let mut fd = WSAPOLLFD { fd: s.as_raw_socket() as _, events: POLLRDNORM, revents: 0 };
+    loop {
+        if cancelled() {
+            return Err(io::Error::other("cancelled"));
+        }
+        // SAFETY: one valid entry; the socket lives as long as `s`
+        match unsafe { WSAPoll(&mut fd, 1, 100) } {
+            0 if end.is_some_and(|e| Instant::now() >= e) => return Err(io::ErrorKind::TimedOut.into()),
+            0 => {}
+            // readable, closed, or an error that the read reports
+            _ => return Ok(()),
+        }
+    }
+}
+
 pub enum Stream {
-    Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Plain(Sock),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Sock>>),
 }
 
 impl Stream {
     pub fn tcp(&self) -> &TcpStream {
         match self {
-            Stream::Plain(s) => s,
-            Stream::Tls(s) => &s.sock,
+            Stream::Plain(s) => &s.0,
+            Stream::Tls(s) => &s.sock.0,
         }
     }
     pub fn set_timeout(&self, d: Option<Duration>) {
@@ -746,7 +788,7 @@ fn read_line_raw<R: BufRead>(r: &mut R, left: &mut usize, deadline: &Deadline) -
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn socks5_connect(s: &mut TcpStream, host: &str, port: u16, user: &Option<(String, String)>) -> Result<(), String> {
+fn socks5_connect<S: Read + Write>(s: &mut S, host: &str, port: u16, user: &Option<(String, String)>) -> Result<(), String> {
     let e = |x: io::Error| format!("SOCKS5: {x}");
     // lengths are sent in one byte
     if host.len() > 255 || user.as_ref().is_some_and(|(u, p)| u.len() > 255 || p.len() > 255) {
@@ -810,13 +852,16 @@ fn connect_dl(u: &ParsedUrl, opts: &HttpOptions, deadline: &Deadline, alpn_http1
     let addrs = resolve(&connect_host, connect_port, deadline)?;
     let dns_ms = ms(t0.elapsed());
     let t1 = Instant::now();
-    let mut tcp = tcp_connect(&addrs, deadline)?;
+    let tcp = tcp_connect(&addrs, deadline)?;
     if let Some(c) = current_cancel() {
         c.watch(&tcp);
     }
     let t = deadline.remaining()?.or(Some(Duration::from_secs(120)));
     let _ = tcp.set_read_timeout(t);
     let _ = tcp.set_write_timeout(t);
+    let remote = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    let local = tcp.local_addr().map(|a| a.to_string()).unwrap_or_default();
+    let mut tcp = Sock(tcp);
     let mut via_http_proxy = false;
     let mut proxy_auth = None;
     if let Some((p, _)) = &proxy {
@@ -854,8 +899,6 @@ fn connect_dl(u: &ParsedUrl, opts: &HttpOptions, deadline: &Deadline, alpn_http1
         }
     }
     let tcp_ms = ms(t1.elapsed());
-    let remote = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let local = tcp.local_addr().map(|a| a.to_string()).unwrap_or_default();
     let mut tls_ms = 0.0;
     let mut tls_info = None;
     let stream = if secure {

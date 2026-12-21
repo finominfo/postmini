@@ -482,7 +482,7 @@ mod tests {
         s.save_jar(&s.jar()).unwrap();
         s.save("history.json", &s.load::<Vec<HistoryEntry>>("history.json")).unwrap();
         for f in ["globals.json", "settings.json", "cookies.json", "history.json"] {
-            let kept = std::fs::read_dir(&s.dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(f) && std::fs::read_to_string(e.path()).unwrap() == "{ damaged");
+            let kept = std::fs::read_dir(&s.dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(f) && std::fs::read(e.path()).unwrap() == b"{ damaged");
             assert!(kept, "{f}");
         }
     }
