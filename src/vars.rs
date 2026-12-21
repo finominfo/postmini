@@ -15,7 +15,7 @@ pub struct Scope {
 
 impl Scope {
     pub fn from_env(e: &Environment) -> Self {
-        Scope { vars: e.values.iter().map(|v| (v.key.clone(), v.value.clone(), v.enabled)).collect() }
+        Scope { vars: e.values.iter().filter(|v| !v.key.is_empty()).map(|v| (v.key.clone(), v.value.clone(), v.enabled)).collect() }
     }
     pub fn from_vars(v: &[Variable]) -> Self {
         Scope { vars: v.iter().map(|v| (v.key.clone(), v.value.clone(), !v.disabled)).collect() }
@@ -426,5 +426,12 @@ mod tests {
         s.write_env(&mut e);
         let got: Vec<_> = e.values.iter().map(|v| (value_to_string(&v.value), v.enabled, v.kind.clone())).collect();
         assert_eq!(got, vec![("dev".to_string(), true, "default".to_string()), ("prod".to_string(), false, "secret".to_string())]);
+    }
+
+    #[test]
+    fn empty_placeholder_rows_are_not_variables() {
+        let mut e = Environment::new("e");
+        e.values = vec![EnvVar::new("a", "1"), EnvVar::new("", "")];
+        assert_eq!(Scope::from_env(&e).to_json(), serde_json::json!({"a": "1"}));
     }
 }

@@ -899,7 +899,8 @@ impl App {
             }
             Action::ExportEnv(id) => {
                 let e = if id == tabs::GLOBALS_ID { Some(self.globals.clone()) } else { self.envs.iter().find(|e| e.id == id).cloned() };
-                if let Some(e) = e {
+                if let Some(mut e) = e {
+                    e.values.retain(|v| !v.key.is_empty());
                     let name = format!("{}.postman_{}.json", crate::storage::safe_name(&e.name), if id == tabs::GLOBALS_ID { "globals" } else { "environment" });
                     self.dialog = Some(dialogs::Dialog::export(name, serde_json::to_string_pretty(&e).unwrap_or_default()));
                 }
