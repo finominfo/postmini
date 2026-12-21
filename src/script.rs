@@ -243,7 +243,8 @@ impl Engine {
     fn new() -> Result<Engine, String> {
         let rt = Runtime::new().map_err(|e| format!("Cannot create JS runtime: {e}"))?;
         rt.set_memory_limit(256 * 1024 * 1024);
-        rt.set_max_stack_size(2 * 1024 * 1024);
+        // must stay well below the native stack: spawned threads have 2 MB, the main thread on Windows 1 MB
+        rt.set_max_stack_size(512 * 1024);
         let epoch = Instant::now();
         let deadline = Arc::new(AtomicU64::new(u64::MAX));
         let d2 = deadline.clone();
@@ -487,4 +488,22 @@ pub fn request_json(r: &crate::model::Request, name: &str, id: &str) -> Value {
         m.insert("pathVariables".into(), json!(r.url.variable.iter().map(|v| json!({"key": v.key, "value": v.value})).collect::<Vec<_>>()));
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn run_script(code: &str, vars: &mut VarContext) -> ScriptResult {
+        let settings = Settings::default();
+        run(ScriptRun { event: "test", scripts: &[("t".into(), code.into())], request: json!({}), response: None, cookies: json!([]), info: json!({}), settings: &settings, jar: Some(crate::http::new_jar()) }, vars)
+    }
+
+    /// Runaway recursion has to end as a script error; it used to overflow the native stack and kill the process.
+    #[test]
+    fn deep_recursion_is_a_script_error() {
+        for code in ["function f(n) { return f(n + 1) + 1; } f(0);", "var a = []; for (var i = 0; i < 200000; i++) a = [a]; JSON.stringify(a);", "function g(o) { return [1].map(function () { return g(o); }); } g({});"] {
+            let r = run_script(code, &mut VarContext::default());
+            assert!(!r.errors.is_empty(), "{code}");
+        }
+    }
 }
