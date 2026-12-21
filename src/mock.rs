@@ -59,7 +59,11 @@ fn path_of(raw: &str) -> (String, Vec<(String, String)>) {
         r.find('/').map(|j| &r[j..]).unwrap_or("/")
     } else if base.starts_with("{{") {
         match base.find("}}") {
-            Some(i) => &base[i + 2..],
+            // {{host}}:8080/path or {{sub}}.example.com/path: the rest of the host is not part of the path
+            Some(i) => match &base[i + 2..] {
+                r if r.starts_with([':', '.']) => r.find('/').map(|j| &r[j..]).unwrap_or("/"),
+                r => r,
+            },
             None => base,
         }
     } else if base.starts_with('/') {
@@ -307,5 +311,12 @@ mod tests {
             std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
         });
         assert!(freed);
+    }
+
+    #[test]
+    fn host_variable_with_port_is_not_part_of_the_path() {
+        assert_eq!(super::path_of("{{host}}:8080/users?a=1").0, "/users");
+        assert_eq!(super::path_of("{{baseUrl}}/users").0, "/users");
+        assert_eq!(super::path_of("{{baseUrl}}").0, "/");
     }
 }
