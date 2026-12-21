@@ -60,6 +60,11 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// File names on Windows are not case sensitive
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
 /// Read and parse a file. When it exists but cannot be parsed, a copy is kept next to it, because
 /// the next save replaces the file with the defaults used instead.
 fn read_or_keep<T>(path: &Path, parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
@@ -112,7 +117,7 @@ impl Store {
                             }
                             // files dropped in manually (other name / missing ids): normalize to <id>.postman_collection.json
                             let canon = self.coll_path(c.id());
-                            if canon != e.path() {
+                            if !same_file(&canon, &e.path()) {
                                 if self.save_collection(&c).is_ok() {
                                     let _ = std::fs::remove_file(e.path());
                                 }
@@ -146,7 +151,7 @@ impl Store {
                     continue;
                 }
                 // as with collections: normalize to <id>.postman_environment.json, otherwise every save adds a copy
-                if self.env_path(&env.id) != p && self.save_environment(&env).is_ok() {
+                if !same_file(&self.env_path(&env.id), &p) && self.save_environment(&env).is_ok() {
                     let _ = std::fs::remove_file(&p);
                 }
                 out.push(env);
@@ -249,5 +254,12 @@ mod tests {
             let kept = std::fs::read_dir(&s.dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(f) && std::fs::read_to_string(e.path()).unwrap() == "{ damaged");
             assert!(kept, "{f}");
         }
+    }
+
+    /// On Windows both names are the same file, so it must not be removed after it was "moved".
+    #[test]
+    fn names_differing_only_in_case_are_the_same_file() {
+        assert!(same_file(Path::new("C:\\d\\ABC.postman_collection.json"), Path::new("C:\\d\\abc.postman_collection.json")));
+        assert!(!same_file(Path::new("a.json"), Path::new("b.json")));
     }
 }
