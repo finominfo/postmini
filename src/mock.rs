@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
+use crate::auth::pct_decode;
 use crate::model::{value_to_string, Collection};
 
 #[derive(Clone, Debug)]
@@ -72,13 +73,13 @@ fn path_of(raw: &str) -> (String, Vec<(String, String)>) {
         base.find('/').map(|j| &base[j..]).unwrap_or("/")
     };
     let query = q
-        .map(|q| q.split('&').filter(|p| !p.is_empty()).map(|p| match p.split_once('=') { Some((a, b)) => (a.to_string(), b.to_string()), None => (p.to_string(), String::new()) }).collect())
+        .map(|q| q.split('&').filter(|p| !p.is_empty()).map(|p| match p.split_once('=') { Some((a, b)) => (pct_decode(a), pct_decode(b)), None => (pct_decode(p), String::new()) }).collect())
         .unwrap_or_default();
     (if rest.is_empty() { "/".into() } else { rest.to_string() }, query)
 }
 
 fn segs(p: &str) -> Vec<String> {
-    p.split('/').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect()
+    p.split('/').filter(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect()
 }
 
 fn build_routes(c: &Collection) -> Vec<Route> {
@@ -318,5 +319,16 @@ mod tests {
         assert_eq!(super::path_of("{{host}}:8080/users?a=1").0, "/users");
         assert_eq!(super::path_of("{{baseUrl}}/users").0, "/users");
         assert_eq!(super::path_of("{{baseUrl}}").0, "/");
+    }
+
+    #[test]
+    fn encoded_requests_match_unencoded_examples() {
+        let mut c = crate::model::Collection::new("m");
+        let mut it = crate::model::Item::new_request("u", Default::default());
+        it.response.push(serde_json::json!({"name": "a", "code": 200, "originalRequest": {"method": "GET", "url": "{{b}}/a b/ő?q=x y"}, "body": "ok"}));
+        c.item.push(it);
+        let r = super::build_routes(&c);
+        let (p, q) = super::path_of("/a%20b/%C5%91?q=x%20y");
+        assert!(super::find_route(&r, "GET", &p, &q, &[]).is_some());
     }
 }
