@@ -619,12 +619,12 @@ pub fn open_browser(url: &str) {
 
 /// Wait on a loopback redirect URI for the authorization response; returns query params.
 fn wait_for_redirect(redirect_uri: &str, timeout_s: u64) -> Result<Vec<(String, String)>, String> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     let u = crate::http::parse_url(redirect_uri, true)?;
     if !(u.host == "localhost" || u.host == "127.0.0.1" || u.host == "::1") {
         return Err(format!("Callback URL must be a loopback address (e.g. http://localhost:5555/callback) so postmini can receive the code. Got {redirect_uri}"));
     }
-    let listener = std::net::TcpListener::bind(("127.0.0.1", u.port)).map_err(|e| format!("Cannot listen on port {}: {e}", u.port))?;
+    let listener = std::net::TcpListener::bind((if u.host == "::1" { "::1" } else { "127.0.0.1" }, u.port)).map_err(|e| format!("Cannot listen on port {}: {e}", u.port))?;
     listener.set_nonblocking(true).ok();
     let start = std::time::Instant::now();
     loop {
@@ -634,9 +634,14 @@ fn wait_for_redirect(redirect_uri: &str, timeout_s: u64) -> Result<Vec<(String, 
         match listener.accept() {
             Ok((mut s, _)) => {
                 s.set_nonblocking(false).ok();
-                let mut rd = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
+                // browsers open speculative connections that stay silent; do not wait for those
+                s.set_read_timeout(Some(std::time::Duration::from_secs(1))).ok();
+                s.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+                let mut rd = BufReader::new(s.try_clone().map_err(|e| e.to_string())?.take(64 * 1024));
                 let mut line = String::new();
-                rd.read_line(&mut line).ok();
+                if rd.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
                 let target = line.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let (_, q) = split_url(&format!("http://x{target}"));
                 // implicit flow returns token in fragment: serve page that re-posts fragment as query
@@ -777,5 +782,26 @@ mod tests {
         let mut data = b"hawk.1.payload\n\n".to_vec();
         data.extend([0xff, 0xfe, b'\n']);
         assert!(r.headers[0].1.contains(&B64.encode(Sha256::digest(&data))), "{:?}", r.headers);
+    }
+
+    /// Browsers open speculative connections that never send anything.
+    #[test]
+    fn oauth_callback_ignores_silent_connections() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(wait_for_redirect(&format!("http://localhost:{port}/cb"), 20));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _silent = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"GET /cb?code=abc HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let _ = s.read_to_end(&mut vec![]);
+        });
+        let q = rx.recv_timeout(std::time::Duration::from_secs(8)).expect("still waiting").unwrap();
+        assert_eq!(q, vec![("code".to_string(), "abc".to_string())]);
     }
 }
