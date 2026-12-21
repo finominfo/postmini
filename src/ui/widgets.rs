@@ -500,6 +500,18 @@ impl TextIndex {
     }
 }
 
+/// The part of a line that is laid out: formatting a minified file of several MB as one line takes too long.
+fn display_line(line: &str) -> (&str, bool) {
+    if line.len() <= 20_000 {
+        return (line, false);
+    }
+    let mut e = 20_000;
+    while !line.is_char_boundary(e) {
+        e -= 1;
+    }
+    (&line[..e], true)
+}
+
 /// Virtualized, highlighted, line-numbered view: only visible lines are laid out.
 pub fn virtual_text(ui: &mut Ui, idx: &TextIndex, dark: bool, filter: &str, wrap: bool, scroll_to: Option<usize>) {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -522,13 +534,20 @@ pub fn virtual_text(ui: &mut Ui, idx: &TextIndex, dark: bool, filter: &str, wrap
     if wrap {
         // wrapped mode: non-virtual but cheap enough for moderate sizes
         sa.show(ui, |ui| {
-            for vi in 0..count.min(20000) {
+            for vi in 0..count.min(WRAP_LINES) {
                 let i = at(vi);
                 let mut job = LayoutJob::default();
                 job.wrap.max_width = ui.available_width() - 50.0;
                 job.append(&format!("{:>w$}  ", i + 1, w = digits), 0.0, fmt(&font, p.punct.gamma_multiply(0.5)));
-                highlight_line(&mut job, idx.line(i), lang, &font, &p);
+                let (line, cut) = display_line(idx.line(i));
+                highlight_line(&mut job, line, lang, &font, &p);
+                if cut {
+                    job.append(" …", 0.0, fmt(&font, p.comment));
+                }
                 ui.add(egui::Label::new(job).selectable(true));
+            }
+            if count > WRAP_LINES {
+                ui.label(RichText::new(format!("… {} more lines (turn off Wrap to see them)", count - WRAP_LINES)).weak());
             }
         });
         return;
@@ -540,16 +559,10 @@ pub fn virtual_text(ui: &mut Ui, idx: &TextIndex, dark: bool, filter: &str, wrap
             let mut job = LayoutJob::default();
             job.wrap.max_width = f32::INFINITY;
             job.append(&format!("{:>w$}  ", i + 1, w = digits), 0.0, fmt(&font, p.punct.gamma_multiply(0.5)));
-            let line = idx.line(i);
-            if line.len() > 20_000 {
-                let mut e = 20_000;
-                while !line.is_char_boundary(e) {
-                    e -= 1;
-                }
-                highlight_line(&mut job, &line[..e], lang, &font, &p);
+            let (line, cut) = display_line(idx.line(i));
+            highlight_line(&mut job, line, lang, &font, &p);
+            if cut {
                 job.append(" …", 0.0, fmt(&font, p.comment));
-            } else {
-                highlight_line(&mut job, line, lang, &font, &p);
             }
             ui.add(egui::Label::new(job).selectable(true).extend());
         }
@@ -557,6 +570,8 @@ pub fn virtual_text(ui: &mut Ui, idx: &TextIndex, dark: bool, filter: &str, wrap
 }
 
 const MAX_INDENT: usize = 40;
+/// Lines shown when wrapping is on; that view lays out every line
+const WRAP_LINES: usize = 20_000;
 
 /// Pretty-print JSON without building a value tree (O(n), one output allocation).
 pub fn pretty_json(s: &str) -> Option<String> {
@@ -716,5 +731,13 @@ mod tests {
         let s = "<a><![CDATA[x > y < z]]></a>";
         assert!(super::pretty_xml(s).contains("<![CDATA[x > y < z]]>"), "{}", super::pretty_xml(s));
         assert!(super::pretty_xml("<a><!-- <b> > --><c>1</c></a>").contains("<!-- <b> > -->"));
+    }
+
+    #[test]
+    fn long_lines_are_cut_for_display() {
+        let s = "á".repeat(30_000);
+        let (shown, cut) = super::display_line(&s);
+        assert!(cut && shown.len() <= 20_000 && s.starts_with(shown));
+        assert_eq!(super::display_line("abc"), ("abc", false));
     }
 }
