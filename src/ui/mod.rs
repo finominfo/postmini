@@ -1676,4 +1676,15 @@ mod tests {
         app.collections[0].item.clear();
         frame(&mut app, &ctx, 1280.0, 800.0);
     }
+
+    #[test]
+    fn small_window_with_console_does_not_panic() {
+        let (mut app, ctx) = test_app();
+        app.show_console = true;
+        for h in [800.0, 420.0, 250.0, 120.0, 20.0] {
+            for _ in 0..3 {
+                frame(&mut app, &ctx, 700.0, h);
+            }
+        }
+    }
 }

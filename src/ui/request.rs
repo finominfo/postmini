@@ -550,7 +550,7 @@ pub fn show(app: &mut App, idx: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
 
     // ---------------------------------------------------------------- request config / response split
     let avail = ui.available_height();
-    let top_h = (avail * tab.split).clamp(120.0, avail - 120.0);
+    let top_h = (avail * tab.split).clamp(120.0, (avail - 120.0).max(120.0));
     let (top_rect, rest) = {
         let r = ui.available_rect_before_wrap();
         let top = egui::Rect::from_min_size(r.min, egui::vec2(r.width(), top_h));
@@ -569,7 +569,7 @@ pub fn show(app: &mut App, idx: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     if sresp.dragged() {
-        tab.split = ((top_h + sresp.drag_delta().y) / avail).clamp(0.15, 0.85);
+        tab.split = ((top_h + sresp.drag_delta().y) / avail.max(1.0)).clamp(0.15, 0.85);
     }
     let mut bottom_ui = ui.new_child(egui::UiBuilder::new().max_rect(rest).layout(egui::Layout::top_down(egui::Align::Min)));
     bottom_ui.set_clip_rect(rest);
