@@ -324,7 +324,7 @@ fn environments(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                         ui.close();
                     }
                     if ui.button(RichText::new("Delete").color(Color32::from_rgb(0xec, 0x5b, 0x56))).clicked() {
-                        actions.push(Action::DeleteEnv(e.id.clone()));
+                        actions.push(Action::Dialog(super::dialogs::Dialog::ConfirmDeleteEnv { id: e.id.clone(), name: e.name.clone() }));
                         ui.close();
                     }
                 });

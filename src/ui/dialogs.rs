@@ -13,6 +13,7 @@ pub enum Dialog {
     Code { tab: u64, lang: usize },
     Cookies { filter: String, domain: String, raw: String, error: String },
     ConfirmDelete { target: Target, label: String },
+    ConfirmDeleteEnv { id: String, name: String },
     ConfirmClose { tab: u64, name: String },
     Mock { coll_id: String, port: String, delay: String },
     Text { title: String, text: String },
@@ -132,6 +133,20 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                                 actions.push(Action::CollChanged(c.clone()));
                             }
                         }
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        }
+        Dialog::ConfirmDeleteEnv { id, name } => {
+            modal(ctx, "Delete", 380.0, &mut open, |ui| {
+                ui.label(format!("Are you sure you want to delete environment \"{name}\" and all its variables?"));
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Delete").color(Color32::from_rgb(0xec, 0x5b, 0x56))).clicked() {
+                        actions.push(Action::DeleteEnv(id.clone()));
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
