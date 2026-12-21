@@ -7,7 +7,7 @@ use md5::Md5;
 use rand::Rng;
 use serde_json::Value;
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512, Sha512_256};
 
 use crate::http::HttpRequest;
 use crate::model::Auth;
@@ -249,22 +249,23 @@ pub fn digest_header(auth: &Auth, method: &str, url: &str, body: &[u8], _: Optio
     let opaque = auth.get("opaque");
     let u = crate::http::parse_url(url, true)?;
     let uri = u.target.clone();
-    let hash = |s: &str| -> String {
+    let hash_bytes = |s: &[u8]| -> String {
         if alg.to_uppercase().starts_with("SHA-256") {
-            sha256_hex(s.as_bytes())
+            sha256_hex(s)
         } else if alg.to_uppercase().starts_with("SHA-512-256") {
-            let full = Sha512::digest(s.as_bytes());
-            hex::encode(&full[..32])
+            // not a truncated SHA-512: it has its own initial values (RFC 7616)
+            hex::encode(Sha512_256::digest(s))
         } else {
-            hex::encode(Md5::digest(s.as_bytes()))
+            hex::encode(Md5::digest(s))
         }
     };
+    let hash = |s: &str| hash_bytes(s.as_bytes());
     let mut ha1 = hash(&format!("{user}:{realm}:{pass}"));
     if alg.to_lowercase().ends_with("-sess") {
         ha1 = hash(&format!("{ha1}:{nonce_v}:{cnonce}"));
     }
     let ha2 = if qop == "auth-int" {
-        let bh = hash(&String::from_utf8_lossy(body));
+        let bh = hash_bytes(body);
         hash(&format!("{method}:{uri}:{bh}"))
     } else {
         hash(&format!("{method}:{uri}"))
@@ -373,8 +374,10 @@ fn apply_hawk(auth: &Auth, req: &mut HttpRequest) -> Result<(), String> {
     let mut hash = String::new();
     if auth.get_bool("includePayloadHash") {
         let ct = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_lowercase()).unwrap_or_default();
-        let data = format!("hawk.1.payload\n{}\n{}\n", ct, String::from_utf8_lossy(&req.body));
-        hash = if alg == "sha1" { B64.encode(Sha1::digest(data.as_bytes())) } else { B64.encode(Sha256::digest(data.as_bytes())) };
+        let mut data = format!("hawk.1.payload\n{ct}\n").into_bytes();
+        data.extend_from_slice(&req.body);
+        data.push(b'\n');
+        hash = if alg == "sha1" { B64.encode(Sha1::digest(&data)) } else { B64.encode(Sha256::digest(&data)) };
     }
     let mut norm = format!("hawk.1.header\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n", ts, nn, req.method.to_uppercase(), u.target, u.host, u.port, hash, ext.replace('\\', "\\\\").replace('\n', "\\n"));
     if !app.is_empty() {
@@ -747,5 +750,32 @@ mod tests {
         let mut r = HttpRequest { method: "GET".into(), url: "http://x/".into(), ..Default::default() };
         apply(&a, &mut r, &[]).unwrap();
         assert!(r.headers[0].1.starts_with("Bearer eyJ"));
+    }
+
+    #[test]
+    fn digest_sha512_256_is_not_truncated_sha512() {
+        // SHA-512/256("abc"), FIPS 180-4 example: HA1/HA2 of an empty challenge are built from the same hash
+        let mut a = Auth::new("digest");
+        for (k, v) in [("username", "u"), ("password", "p"), ("realm", "r"), ("nonce", "n"), ("algorithm", "SHA-512-256")] {
+            a.set_str(k, v);
+        }
+        let h = |s: &str| hex::encode(sha2::Sha512_256::digest(s.as_bytes()));
+        let expected = h(&format!("{}:n:{}", h("u:r:p"), h("GET:/")));
+        assert_eq!(h("abc"), "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23");
+        let got = digest_header(&a, "GET", "http://x/", b"", None).unwrap();
+        assert!(got.contains(&expected), "{got}");
+    }
+    #[test]
+    fn binary_bodies_are_hashed_as_bytes() {
+        let mut a = Auth::new("hawk");
+        for (k, v) in [("authId", "i"), ("authKey", "k"), ("timestamp", "1"), ("nonce", "n")] {
+            a.set_str(k, v);
+        }
+        a.set("includePayloadHash", Value::Bool(true));
+        let mut r = HttpRequest { method: "POST".into(), url: "http://x/".into(), body: vec![0xff, 0xfe], ..Default::default() };
+        apply(&a, &mut r, &[]).unwrap();
+        let mut data = b"hawk.1.payload\n\n".to_vec();
+        data.extend([0xff, 0xfe, b'\n']);
+        assert!(r.headers[0].1.contains(&B64.encode(Sha256::digest(&data))), "{:?}", r.headers);
     }
 }
