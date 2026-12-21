@@ -316,6 +316,9 @@ fn icon() -> egui::IconData {
     egui::IconData { rgba, width: n as u32, height: n as u32 }
 }
 
+/// Longest text kept per console entry, and for all of them together
+const CONSOLE_ENTRY: usize = 100_000;
+const CONSOLE_BYTES: usize = 8_000_000;
 /// Pause after a failed save before it is tried again
 const SAVE_RETRY: Duration = Duration::from_secs(10);
 
@@ -454,14 +457,20 @@ impl App {
     }
     pub fn error(&mut self, s: impl Into<String>) {
         let s = s.into();
-        self.console.push(ConsoleEntry::new("error", s.clone()));
+        self.log(ConsoleEntry::new("error", s.clone()));
         self.toasts.push((s, Instant::now(), true));
     }
 
-    pub fn log(&mut self, e: ConsoleEntry) {
+    pub fn log(&mut self, mut e: ConsoleEntry) {
+        // console.log of a whole response is common: keep the entries, but not megabytes of each
+        if e.text.len() > CONSOLE_ENTRY {
+            e.text = crate::runner::truncate(&e.text, CONSOLE_ENTRY);
+        }
         self.console.push(e);
-        if self.console.len() > 3000 {
-            self.console.drain(0..500);
+        let bytes: usize = self.console.iter().map(|c| c.text.len()).sum();
+        if self.console.len() > 3000 || bytes > CONSOLE_BYTES {
+            let n = (self.console.len() / 6).max(1);
+            self.console.drain(0..n);
         }
     }
 
@@ -646,10 +655,7 @@ impl App {
 
     fn finish_send(&mut self, i: usize, res: SendResult) {
         for c in &res.exec.console {
-            self.console.push(c.clone());
-        }
-        if self.console.len() > 3000 {
-            self.console.drain(0..500);
+            self.log(c.clone());
         }
         if let Some(e) = &res.exec.error {
             self.toasts.push((crate::runner::truncate(e, 200), Instant::now(), true));
@@ -1791,5 +1797,17 @@ mod tests {
         app.save_all(true);
         assert!(app.dirty_colls.is_empty() && !app.dirty_globals);
         assert_eq!(app.store.load_collections().len(), 1);
+    }
+
+    #[test]
+    fn console_memory_is_bounded() {
+        let (mut app, _ctx) = test_app();
+        let cid = add_collection(&mut app, vec![]);
+        for _ in 0..20 {
+            let mut r = result_of(&app, &cid, &[]);
+            r.exec.console.push(ConsoleEntry::new("log", "x".repeat(5_000_000)));
+            app.finish_send(0, r);
+        }
+        assert!(app.console.iter().map(|c| c.text.len()).sum::<usize>() < 10_000_000);
     }
 }
