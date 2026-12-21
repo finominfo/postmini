@@ -658,8 +658,11 @@ pub fn get_script(events: &[Event], listen: &str) -> String {
 }
 
 pub fn set_script(events: &mut Vec<Event>, listen: &str, code: &str) {
-    if let Some(e) = events.iter_mut().find(|e| e.listen == listen) {
+    // `code` is the edited form of get_script: all enabled events of this kind joined
+    let mut enabled = events.iter_mut().filter(|e| e.listen == listen && !e.disabled);
+    if let Some(e) = enabled.next() {
         e.script.exec = code.to_string();
+        enabled.for_each(|e| e.script.exec.clear());
     } else if !code.trim().is_empty() {
         events.push(Event { listen: listen.into(), script: Script { exec: code.into(), extra: Map::new() }, ..Default::default() });
     }
@@ -1015,5 +1018,21 @@ mod tests {
         u.query.push(KV::new("c", "3"));
         u.sync_raw_from_query();
         assert_eq!(u.raw, "http://x/:id?a=1&b=2&c=3");
+    }
+
+    fn ev(code: &str, disabled: bool) -> Event {
+        Event { listen: "test".into(), script: Script { exec: code.into(), extra: Map::new() }, disabled, ..Default::default() }
+    }
+    #[test]
+    fn editing_a_script_with_several_events() {
+        let mut e = vec![ev("a();", false), ev("b();", false)];
+        let edited = get_script(&e, "test") + "\nc();";
+        set_script(&mut e, "test", &edited);
+        assert_eq!(get_script(&e, "test"), edited);
+
+        let mut e = vec![ev("old();", true)];
+        set_script(&mut e, "test", "new();");
+        assert_eq!(get_script(&e, "test"), "new();");
+        assert!(e.iter().any(|x| x.disabled && x.script.exec == "old();"));
     }
 }
