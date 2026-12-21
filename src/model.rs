@@ -313,7 +313,17 @@ impl<'de> Deserialize<'de> for Url {
                 for k in ["protocol", "host", "path", "port"] {
                     m.remove(k);
                 }
-                Url { raw, query, variable, extra: m }
+                let mut u = Url { raw, query, variable, extra: m };
+                // files written by other tools often have only `raw`; without the parsed parts the
+                // Params table is empty and editing it would remove the parameters from the URL
+                if u.query.is_empty() {
+                    let variable = u.variable.clone();
+                    u.sync_from_raw();
+                    if !variable.is_empty() {
+                        u.variable = variable;
+                    }
+                }
+                u
             }
             _ => Url::default(),
         })
@@ -990,5 +1000,20 @@ impl Environment {
             e.id = new_id();
         }
         Ok(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Collections written by other tools often carry only `raw`.
+    #[test]
+    fn query_of_a_raw_only_url_is_editable() {
+        let mut u: Url = serde_json::from_str(r#"{"raw":"http://x/:id?a=1&b=2"}"#).unwrap();
+        assert_eq!(u.query.len(), 2);
+        assert_eq!(u.variable.len(), 1);
+        u.query.push(KV::new("c", "3"));
+        u.sync_raw_from_query();
+        assert_eq!(u.raw, "http://x/:id?a=1&b=2&c=3");
     }
 }
