@@ -672,7 +672,7 @@ pub enum Imported {
 }
 
 pub fn import_text(text: &str) -> Result<Imported, String> {
-    let t = text.trim();
+    let t = crate::model::strip_bom(text).trim();
     if is_curl(t) {
         return parse_curl(t).map(Imported::Request);
     }

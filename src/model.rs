@@ -924,8 +924,14 @@ impl Collection {
 
 static EMPTY: Vec<Item> = Vec::new();
 
+/// Files saved by some Windows tools start with a byte order mark, which the JSON parser rejects.
+pub fn strip_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 /// Parse a collection JSON (v2.0 / v2.1, also v1 best-effort)
 pub fn parse_collection(text: &str) -> Result<Collection, String> {
+    let text = strip_bom(text);
     let v: Value = serde_json::from_str(text).map_err(|e| format!("Invalid JSON: {e}"))?;
     // Postman API wraps in {"collection": {...}}
     let v = match v {
@@ -997,6 +1003,7 @@ impl Environment {
         Environment { id: new_id(), name: name.into(), values: vec![], scope: "environment".into(), extra: Map::new() }
     }
     pub fn parse(text: &str) -> Result<Self, String> {
+        let text = strip_bom(text);
         let v: Value = serde_json::from_str(text).map_err(|e| format!("Invalid JSON: {e}"))?;
         let v = match v {
             Value::Object(ref m) if m.contains_key("environment") && !m.contains_key("values") => m["environment"].clone(),
@@ -1051,5 +1058,12 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), 4);
         assert_eq!(c.item[0].id(), "1");
+    }
+
+    #[test]
+    fn byte_order_mark_is_accepted() {
+        assert!(parse_collection("\u{feff}{\"info\":{\"name\":\"c\"},\"item\":[]}").is_ok());
+        assert!(Environment::parse("\u{feff}{\"name\":\"e\",\"values\":[]}").is_ok());
+        assert!(crate::importer::import_text("\u{feff}{\"info\":{\"name\":\"c\"},\"item\":[]}").is_ok());
     }
 }
