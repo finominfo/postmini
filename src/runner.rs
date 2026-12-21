@@ -420,6 +420,7 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
     let iterations = if opts.iterations == 0 { opts.data.len().max(1) } else { opts.iterations };
     let mut summary = RunSummary { iterations, ..Default::default() };
     let mut total_resp = 0.0;
+    let mut responses = 0usize;
     'outer: for iter in 0..iterations {
         if cancel.load(Ordering::Relaxed) {
             summary.stopped = true;
@@ -459,7 +460,10 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
             summary.tests_passed += ex.passed();
             summary.tests_failed += ex.failed();
             summary.tests_skipped += ex.tests.iter().filter(|t| t.skipped).count();
-            total_resp += r.time_ms;
+            if ex.response.is_some() {
+                total_resp += r.time_ms;
+                responses += 1;
+            }
             let bail_now = opts.bail && (r.error.is_some() || ex.failed() > 0);
             cb(RunEvent::Item(r.clone(), ex.console.clone()));
             summary.results.push(r);
@@ -493,7 +497,7 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
         }
     }
     summary.total_time_ms = start.elapsed().as_secs_f64() * 1000.0;
-    summary.avg_response_ms = if summary.requests > 0 { total_resp / summary.requests as f64 } else { 0.0 };
+    summary.avg_response_ms = if responses > 0 { total_resp / responses as f64 } else { 0.0 };
     cb(RunEvent::Done(summary.clone(), vars));
     summary
 }
@@ -541,5 +545,23 @@ mod tests {
         let s = run_collection(&c, VarContext::default(), &options(1, 5000), &Settings::default(), None, cancel, |_| {});
         assert!(s.stopped);
         assert!(t.elapsed().as_millis() < 2000);
+    }
+
+    #[test]
+    fn average_ignores_requests_without_response() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut s in l.incoming().flatten() {
+                let _ = s.read(&mut [0u8; 2048]);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let mut c = Collection::new("c");
+        c.item = vec![Item::new_request("a", Request { url: Url::from_raw(&format!("http://127.0.0.1:{port}/")), ..Default::default() }), skipped_item("pm.execution.skipRequest();")];
+        let s = run_collection(&c, VarContext::default(), &options(1, 0), &Settings { proxy_mode: "none".into(), ..Default::default() }, None, Arc::new(AtomicBool::new(false)), |_| {});
+        assert!(s.avg_response_ms >= 55.0, "{}", s.avg_response_ms);
     }
 }
