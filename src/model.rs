@@ -2,6 +2,8 @@
 //! Unknown fields are preserved via `extra` maps so round-tripping a
 //! collection exported by Postman does not lose information.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
@@ -724,13 +726,17 @@ impl Item {
         Item { id: Some(new_id()), name: name.into(), item: Some(vec![]), ..Default::default() }
     }
     pub fn ensure_ids(&mut self) {
-        if self.id.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
-            self.id = Some(new_id());
+        self.ensure_unique_ids(&mut HashSet::new());
+    }
+    /// Items are looked up by id everywhere, so a missing or repeated id is replaced.
+    fn ensure_unique_ids(&mut self, seen: &mut HashSet<String>) {
+        if self.id().is_empty() || !seen.insert(self.id().to_string()) {
+            let id = new_id();
+            seen.insert(id.clone());
+            self.id = Some(id);
         }
-        if let Some(ch) = &mut self.item {
-            for c in ch {
-                c.ensure_ids();
-            }
+        for c in self.item.iter_mut().flatten() {
+            c.ensure_unique_ids(seen);
         }
     }
     pub fn id(&self) -> &str {
@@ -786,8 +792,9 @@ impl Collection {
             self.info.postman_id = new_id();
         }
         self.info.schema = SCHEMA_V21.into();
+        let mut seen = HashSet::new();
         for i in &mut self.item {
-            i.ensure_ids();
+            i.ensure_unique_ids(&mut seen);
         }
     }
 
@@ -1034,5 +1041,15 @@ mod tests {
         set_script(&mut e, "test", "new();");
         assert_eq!(get_script(&e, "test"), "new();");
         assert!(e.iter().any(|x| x.disabled && x.script.exec == "old();"));
+    }
+
+    #[test]
+    fn duplicate_item_ids_are_replaced() {
+        let c = parse_collection(r#"{"info":{"name":"c"},"item":[{"id":"1","name":"a","request":"http://a"},{"id":"1","name":"b","request":"http://b"},{"name":"f","id":"1","item":[{"id":"2","name":"c","request":"http://c"}]}]}"#).unwrap();
+        let mut ids: Vec<_> = c.requests().iter().map(|(_, i)| i.id().to_string()).chain([c.item[2].id().to_string()]).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(c.item[0].id(), "1");
     }
 }
