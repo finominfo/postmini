@@ -225,6 +225,7 @@ pub enum Action {
     CloseOthers(u64),
     DuplicateTab(u64),
     SaveExample(u64),
+    DeleteExample(u64, usize),
     Toast(String),
     Error(String),
     Dialog(dialogs::Dialog),
@@ -1045,6 +1046,23 @@ impl App {
                 }
             }
             Action::SaveExample(id) => self.save_example(id),
+            Action::DeleteExample(id, i) => {
+                let Some(t) = self.tab_index(id) else { return };
+                let TabKind::Request(r) = &mut self.tabs[t].kind else { return };
+                if i >= r.item.response.len() {
+                    return;
+                }
+                let ex = r.item.response.remove(i);
+                // like saving an example, this applies to the collection at once
+                if let Some((cid, iid)) = r.origin.clone() {
+                    if let Some(it) = self.coll_mut(&cid).and_then(|c| c.find_path_by_id(&iid).and_then(|p| c.get_mut(&p))) {
+                        if let Some(p) = it.response.iter().position(|e| *e == ex) {
+                            it.response.remove(p);
+                        }
+                        self.dirty_colls.insert(cid);
+                    }
+                }
+            }
             Action::Toast(s) => self.toast(s),
             Action::Error(s) => self.error(s),
             Action::Dialog(d) => self.dialog = Some(d),
@@ -1286,9 +1304,12 @@ impl App {
                 if let Some(c) = self.coll_mut(&cid) {
                     if let Some(p) = c.find_path_by_id(&iid) {
                         if let Some(it) = c.get_mut(&p) {
-                            it.response.push(ex);
+                            it.response.push(ex.clone());
                         }
                     }
+                }
+                if let TabKind::Request(r) = &mut self.tabs[i].kind {
+                    r.item.response.push(ex);
                 }
                 self.dirty_colls.insert(cid);
                 self.toast("Response saved as example");
@@ -1965,5 +1986,27 @@ mod tests {
             assert!(r.bulk);
         }
         frame(&mut app, &ctx, 1280.0, 800.0);
+    }
+
+    #[test]
+    fn examples_are_added_and_deleted_in_both_places() {
+        let (mut app, ctx) = test_app();
+        let it = Item::new_request("r", Request::default());
+        let iid = it.id().to_string();
+        let cid = add_collection(&mut app, vec![it]);
+        app.open_item(&cid, &iid);
+        let i = app.active;
+        let id = app.tabs[i].id;
+        let mut res = result_of(&app, &cid, &[]);
+        res.exec.response = Some(crate::http::HttpResponse { status: 200, ..Default::default() });
+        if let TabKind::Request(r) = &mut app.tabs[i].kind {
+            r.result = Some(res);
+        }
+        app.handle(Action::SaveExample(id), &ctx);
+        let count = |app: &App| (matches!(&app.tabs[i].kind, TabKind::Request(r) if r.item.response.len() == 1), app.collections[0].item[0].response.len());
+        assert_eq!(count(&app), (true, 1));
+        app.handle(Action::DeleteExample(id, 0), &ctx);
+        app.save_tab(id);
+        assert_eq!(count(&app), (false, 0));
     }
 }

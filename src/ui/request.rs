@@ -481,8 +481,7 @@ pub fn show(app: &mut App, idx: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
                         });
                     }
                     if let Some(i) = del {
-                        tab.item.response.remove(i);
-                        tab.dirty = true;
+                        actions.push(Action::DeleteExample(tab_id, i));
                     }
                 });
             }
