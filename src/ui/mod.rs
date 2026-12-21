@@ -316,6 +316,9 @@ fn icon() -> egui::IconData {
     egui::IconData { rgba, width: n as u32, height: n as u32 }
 }
 
+/// Pause after a failed save before it is tried again
+const SAVE_RETRY: Duration = Duration::from_secs(10);
+
 impl App {
     fn new(store: Store, settings: Settings, ctx: &egui::Context) -> Self {
         let collections = store.load_collections();
@@ -468,30 +471,42 @@ impl App {
             return;
         }
         self.last_save = Instant::now();
+        // whatever cannot be written stays marked as changed and is tried again later
+        let mut errors = vec![];
         for id in std::mem::take(&mut self.dirty_colls) {
-            if let Some(c) = self.coll(&id) {
-                if let Err(e) = self.store.save_collection(c) {
-                    self.error(format!("Saving collection failed: {e}"));
-                }
+            if let Some(Err(e)) = self.coll(&id).map(|c| self.store.save_collection(c)) {
+                errors.push(format!("Saving collection failed: {e}"));
+                self.dirty_colls.insert(id);
             }
         }
         for id in std::mem::take(&mut self.dirty_envs) {
-            if let Some(e) = self.envs.iter().find(|e| e.id == id) {
-                let _ = self.store.save_environment(e);
+            if let Some(Err(e)) = self.envs.iter().find(|e| e.id == id).map(|e| self.store.save_environment(e)) {
+                errors.push(format!("Saving environment failed: {e}"));
+                self.dirty_envs.insert(id);
             }
         }
         if std::mem::take(&mut self.dirty_globals) {
-            self.store.save_globals(&self.globals);
+            if let Err(e) = self.store.save_globals(&self.globals) {
+                errors.push(format!("Saving globals failed: {e}"));
+                self.dirty_globals = true;
+            }
         }
         if std::mem::take(&mut self.dirty_history) {
-            self.store.save("history.json", &self.history);
+            if let Err(e) = self.store.save("history.json", &self.history) {
+                errors.push(format!("Saving history failed: {e}"));
+                self.dirty_history = true;
+            }
+        }
+        if !errors.is_empty() {
+            self.last_save += SAVE_RETRY;
+            errors.into_iter().for_each(|e| self.error(e));
         }
     }
 
     fn save_state(&mut self) {
         self.save_all(true);
         let st = State { active_env: self.active_env.clone(), open_tabs: vec![], expanded: self.expanded.iter().cloned().collect() };
-        self.store.save("state.json", &st);
+        let _ = self.store.save("state.json", &st);
         let mut saved = SavedTabs { tabs: vec![], active: 0 };
         for (i, t) in self.tabs.iter().enumerate() {
             match &t.kind {
@@ -505,7 +520,9 @@ impl App {
                 _ => {}
             }
         }
-        self.store.save("tabs.json", &saved);
+        if let Err(e) = self.store.save("tabs.json", &saved) {
+            self.error(format!("Saving open tabs failed: {e}"));
+        }
         self.store.save_jar(&self.jar);
         self.store.save_settings(&self.settings);
     }
@@ -702,8 +719,12 @@ impl App {
                     }
                 }
                 if ok {
-                    self.dirty_colls.insert(cid);
+                    self.dirty_colls.insert(cid.clone());
                     self.save_all(true);
+                    if self.dirty_colls.contains(&cid) {
+                        // the error was reported by save_all
+                        return;
+                    }
                     if let TabKind::Request(r) = &mut self.tabs[i].kind {
                         r.dirty = false;
                     }
@@ -887,7 +908,7 @@ impl App {
             }
             Action::SetActiveEnv(id) => {
                 self.active_env = id;
-                self.store.save("state.json", &State { active_env: self.active_env.clone(), open_tabs: vec![], expanded: self.expanded.iter().cloned().collect() });
+                let _ = self.store.save("state.json", &State { active_env: self.active_env.clone(), open_tabs: vec![], expanded: self.expanded.iter().cloned().collect() });
             }
             Action::DuplicateEnv(id) => {
                 if let Some(e) = self.envs.iter().find(|e| e.id == id).cloned() {
@@ -1745,5 +1766,30 @@ mod tests {
         for s in [&v.globals, &v.environment, &v.collection] {
             assert!(s.get("a").is_some() && s.get("b").is_some());
         }
+    }
+
+    #[test]
+    fn failed_save_is_reported_and_retried() {
+        let (mut app, _ctx) = test_app();
+        let it = Item::new_request("r", Request::default());
+        let iid = it.id().to_string();
+        let cid = add_collection(&mut app, vec![it]);
+        app.open_item(&cid, &iid);
+        let id = app.tabs[app.active].id;
+        if let TabKind::Request(r) = &mut app.tabs[app.active].kind {
+            r.dirty = true;
+        }
+        // a file in place of the directory makes every write fail
+        std::fs::remove_dir_all(&app.store.dir).unwrap();
+        std::fs::write(&app.store.dir, "").unwrap();
+        app.dirty_globals = true;
+        app.save_tab(id);
+        assert!(matches!(&app.tabs[app.active].kind, TabKind::Request(r) if r.dirty));
+        assert!(app.dirty_colls.contains(&cid) && app.dirty_globals);
+        assert!(!app.toasts.iter().any(|t| t.0 == "Saved"));
+        std::fs::remove_file(&app.store.dir).unwrap();
+        app.save_all(true);
+        assert!(app.dirty_colls.is_empty() && !app.dirty_globals);
+        assert_eq!(app.store.load_collections().len(), 1);
     }
 }

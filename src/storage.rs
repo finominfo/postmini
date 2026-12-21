@@ -177,21 +177,19 @@ impl Store {
                 g
             })
     }
-    pub fn save_globals(&self, g: &Environment) {
+    pub fn save_globals(&self, g: &Environment) -> Result<(), String> {
         let mut g = g.clone();
         g.values.retain(|v| !v.key.is_empty());
-        if let Ok(s) = serde_json::to_string_pretty(&g) {
-            let _ = write_atomic(&self.dir.join("globals.json"), s.as_bytes());
-        }
+        let s = serde_json::to_string_pretty(&g).map_err(|e| e.to_string())?;
+        write_atomic(&self.dir.join("globals.json"), s.as_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn load<T: for<'de> Deserialize<'de> + Default>(&self, name: &str) -> T {
         read_or_keep(&self.dir.join(name), |t| serde_json::from_str(t).ok()).unwrap_or_default()
     }
-    pub fn save<T: Serialize>(&self, name: &str, v: &T) {
-        if let Ok(s) = serde_json::to_string(v) {
-            let _ = write_atomic(&self.dir.join(name), s.as_bytes());
-        }
+    pub fn save<T: Serialize>(&self, name: &str, v: &T) -> Result<(), String> {
+        let s = serde_json::to_string(v).map_err(|e| e.to_string())?;
+        write_atomic(&self.dir.join(name), s.as_bytes()).map_err(|e| e.to_string())
     }
     pub fn load_settings(&self) -> Settings {
         self.load("settings.json")
@@ -243,10 +241,10 @@ mod tests {
         for f in ["globals.json", "settings.json", "cookies.json", "history.json"] {
             std::fs::write(s.dir.join(f), "{ damaged").unwrap();
         }
-        s.save_globals(&s.load_globals());
+        s.save_globals(&s.load_globals()).unwrap();
         s.save_settings(&s.load_settings());
         s.save_jar(&s.jar());
-        s.save("history.json", &s.load::<Vec<HistoryEntry>>("history.json"));
+        s.save("history.json", &s.load::<Vec<HistoryEntry>>("history.json")).unwrap();
         for f in ["globals.json", "settings.json", "cookies.json", "history.json"] {
             let kept = std::fs::read_dir(&s.dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(f) && std::fs::read_to_string(e.path()).unwrap() == "{ damaged");
             assert!(kept, "{f}");
