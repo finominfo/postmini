@@ -827,11 +827,13 @@ struct BodyRead {
     truncated: bool,
     /// the body ended where the framing said it would, so the connection can be reused
     complete: bool,
+    /// the connection ended earlier than the framing said
+    cut_off: bool,
 }
 
 fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str, status: u16, limit: usize, deadline: &Deadline) -> Result<BodyRead, String> {
     let get = |n: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.trim().to_string());
-    let mut out = BodyRead { data: Vec::new(), wire: 0, truncated: false, complete: true };
+    let mut out = BodyRead { data: Vec::new(), wire: 0, truncated: false, complete: true, cut_off: false };
     if method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status) {
         return Ok(out);
     }
@@ -868,7 +870,7 @@ fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str,
             let size_s = line.split(';').next().unwrap_or("").trim();
             if size_s.is_empty() {
                 // connection ended in the middle of the chunk stream
-                out.complete = false;
+                out.cut_off = true;
                 break;
             }
             let size = usize::from_str_radix(size_s, 16).map_err(|_| format!("Invalid chunk size: {}", line.chars().take(40).collect::<String>()))?;
@@ -885,18 +887,18 @@ fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str,
             }
             // the chunk is streamed through `buf`: its announced size is never allocated up front
             if !copy(rd, &mut out, Some(size), false)? {
-                out.complete = false;
+                out.cut_off = true;
                 break;
             }
             let mut crlf = [0u8; 2];
             if rd.read_exact(&mut crlf).is_err() {
-                out.complete = false;
+                out.cut_off = true;
                 break;
             }
             out.wire += 2;
         }
     } else if let Some(cl) = get("content-length").and_then(|c| c.parse::<usize>().ok()) {
-        out.complete = copy(rd, &mut out, Some(cl), false)?;
+        out.cut_off = !copy(rd, &mut out, Some(cl), false)?;
     } else {
         // no framing: the body ends when the server closes the connection
         copy(rd, &mut out, None, true)?;
@@ -1207,7 +1209,10 @@ fn exchange_on(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline, u: &P
         }
         break (status, reason, version.trim_start_matches("HTTP/").to_string(), hs, header_bytes);
     };
-    let BodyRead { data, wire, truncated, complete } = read_body(&mut rd, &resp_headers, &req.method, status, opts.max_response_bytes, deadline)?;
+    let BodyRead { data, wire, truncated, complete, cut_off } = read_body(&mut rd, &resp_headers, &req.method, status, opts.max_response_bytes, deadline)?;
+    if cut_off {
+        return Err(format!("Response aborted: the server closed the connection before the whole body arrived ({} bytes received)", data.len()).into());
+    }
     let enc = resp_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-encoding")).map(|(_, v)| v.clone()).unwrap_or_default();
     let (body, over_limit) = decompress(data, &enc, opts.max_response_bytes, truncated);
     let truncated = truncated || over_limit;
@@ -1554,9 +1559,9 @@ mod tests {
     #[test]
     fn huge_chunk_size_does_not_allocate() {
         let (port, _) = serve("127.0.0.1:0", |_, _| Some(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nfffffffffff\r\nabc".to_vec()));
-        let l = get(format!("http://127.0.0.1:{port}/"));
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions::default());
         // would abort the process when the announced chunk size is allocated up front
-        assert!(l.text().starts_with("abc"));
+        assert!(r.err().expect("accepted").contains("3 bytes received"));
     }
 
     #[test]
@@ -1734,5 +1739,22 @@ mod tests {
         for (pattern, sent) in [("", false), ("  ", false), ("*", true), ("example.com", true), ("example.com:443", true), ("other.com", false)] {
             assert_eq!(client_cert_for(&with(pattern), "example.com", 443).is_some(), sent, "{pattern:?}");
         }
+    }
+
+    #[test]
+    fn response_cut_off_by_the_server_is_an_error() {
+        let run = |resp: &'static [u8]| {
+            let (port, _) = serve("127.0.0.1:0", move |_, _| Some(resp.to_vec()));
+            execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions::default())
+        };
+        for r in [
+            &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\nabc"[..],
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc",
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+        ] {
+            assert!(run(r).err().expect("accepted").contains("aborted"), "{}", String::from_utf8_lossy(r));
+        }
+        assert_eq!(run(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc").unwrap().body, b"abc");
+        assert_eq!(run(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc").unwrap().body, b"abc");
     }
 }
