@@ -660,6 +660,17 @@ fn wait_for_redirect(redirect_uri: &str, timeout_s: u64) -> Result<Vec<(String, 
     }
 }
 
+/// Any web page can send a request to the local callback port, only the real answer knows the state.
+fn check_state(got: &str, sent: &str) -> Result<(), String> {
+    if got.is_empty() {
+        return Err("The authorization response has no state parameter, so it may not belong to this login. Request the token again.".into());
+    }
+    if got != sent {
+        return Err("State mismatch in authorization response".into());
+    }
+    Ok(())
+}
+
 /// Perform an OAuth 2.0 grant ("Get New Access Token")
 pub fn oauth2_get_token(auth: &Auth, opts: &crate::http::HttpOptions) -> Result<TokenResult, String> {
     let grant = auth.get_or("grant_type", "authorization_code");
@@ -708,9 +719,7 @@ pub fn oauth2_get_token(auth: &Auth, opts: &crate::http::HttpOptions) -> Result<
             if !get("error").is_empty() {
                 return Err(format!("Authorization error: {} {}", get("error"), get("error_description")));
             }
-            if get("state") != state && !get("state").is_empty() {
-                return Err("State mismatch in authorization response".into());
-            }
+            check_state(&get("state"), &state)?;
             if grant == "implicit" {
                 let t = get("access_token");
                 if t.is_empty() {
@@ -815,5 +824,12 @@ mod tests {
         let mut a = Auth::new("oauth2");
         a.set_str("authUrl", "file:///tmp/x");
         assert!(oauth2_get_token(&a, &Default::default()).unwrap_err().contains("http"));
+    }
+
+    #[test]
+    fn oauth_state_is_required() {
+        assert!(check_state("abc", "abc").is_ok());
+        assert!(check_state("", "abc").unwrap_err().contains("no state"));
+        assert!(check_state("x", "abc").unwrap_err().contains("mismatch"));
     }
 }
