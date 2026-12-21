@@ -65,11 +65,17 @@ fn tokenize(cmd: &str) -> Vec<String> {
                                 i += 2;
                             }
                             'u' if i + 4 < chars.len() => {
-                                let h: String = chars[i + 1..i + 5].iter().collect();
-                                if let Some(ch) = u32::from_str_radix(&h, 16).ok().and_then(char::from_u32) {
-                                    cur.push(ch);
-                                }
+                                let hex = |at: usize| chars.get(at..at + 4).and_then(|h| u16::from_str_radix(&h.iter().collect::<String>(), 16).ok());
+                                let mut units: Vec<u16> = hex(i + 1).into_iter().collect();
                                 i += 4;
+                                // characters above U+FFFF (emoji) are written as two \u escapes
+                                if matches!(units[..], [0xd800..=0xdbff]) && chars.get(i + 1) == Some(&'\\') && chars.get(i + 2) == Some(&'u') {
+                                    if let Some(low @ 0xdc00..=0xdfff) = hex(i + 3) {
+                                        units.push(low);
+                                        i += 6;
+                                    }
+                                }
+                                cur.push_str(&String::from_utf16_lossy(&units));
                             }
                             o => {
                                 cur.push('\\');
@@ -158,6 +164,7 @@ pub fn parse_curl(cmd: &str) -> Result<Request, String> {
     let mut get = false;
     let mut auth: Option<Auth> = None;
     let mut upload: Option<String> = None;
+    let mut digest = false;
     let mut i = 1;
     let takes_arg = ["-o", "--output", "-m", "--max-time", "--connect-timeout", "-x", "--proxy", "--cacert", "--cert", "--key", "-w", "--write-out", "-c", "--cookie-jar", "-r", "--range", "--retry", "-E", "--limit-rate", "-Y", "-y", "--proxy-user", "-U", "--resolve", "--interface", "--max-redirs", "-C", "-D", "-K", "-P", "-Q", "-t", "-z"];
     while i < toks.len() {
@@ -218,7 +225,7 @@ pub fn parse_curl(cmd: &str) -> Result<Request, String> {
                         };
                         form.push(KV { key: k.into(), kind: Some("file".into()), src: Some(Value::String(p)), content_type: ct, ..Default::default() });
                     } else {
-                        let v = v.strip_prefix('<').map(|p| std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_else(|| v.to_string());
+                        let v = v.strip_prefix('<').filter(|_| flag != "--form-string").map(|p| std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_else(|| v.to_string());
                         form.push(KV { key: k.into(), value: v, kind: Some("text".into()), ..Default::default() });
                     }
                 }
@@ -231,14 +238,7 @@ pub fn parse_curl(cmd: &str) -> Result<Request, String> {
                 a.set_str("password", &pass);
                 auth = Some(a);
             }
-            "--digest" => {
-                if let Some(a) = &mut auth {
-                    let mut d = Auth::new("digest");
-                    d.set_str("username", &a.get("username"));
-                    d.set_str("password", &a.get("password"));
-                    *a = d;
-                }
-            }
+            "--digest" => digest = true,
             "--oauth2-bearer" => {
                 let mut a = Auth::new("bearer");
                 a.set_str("token", &arg(&inline));
@@ -274,6 +274,9 @@ pub fn parse_curl(cmd: &str) -> Result<Request, String> {
             }
         }
         i += 1;
+    }
+    if let Some(a) = auth.as_mut().filter(|a| digest && a.kind == "basic") {
+        a.kind = "digest".into();
     }
     if url.is_empty() {
         return Err("No URL found in curl command".into());
@@ -748,6 +751,17 @@ mod tests {
         let r = parse_curl(&cmd.replace(['\r', '\n'], " ")).unwrap();
         assert_eq!((r.url.raw.as_str(), r.method.as_str(), r.header.len()), ("https://x.com/a", "POST", 1));
         assert_eq!(parse_curl("curl http://h/a\\ b").unwrap().url.raw, "http://h/a b");
+    }
+
+    #[test]
+    fn curl_surrogate_pairs() {
+        let r = parse_curl(r#"curl http://h/ --data-raw $'{"a":"\ud83d\ude00\u00e1"}'"#).unwrap();
+        assert_eq!(r.body.unwrap().raw.as_deref(), Some("{\"a\":\"😀á\"}"));
+    }
+    #[test]
+    fn curl_options_in_any_order() {
+        assert_eq!(parse_curl("curl --digest -u a:b http://h/").unwrap().auth.unwrap().kind, "digest");
+        assert_eq!(parse_curl("curl --form-string 'a=<b' http://h/").unwrap().body.unwrap().formdata[0].value, "<b");
     }
 }
 
