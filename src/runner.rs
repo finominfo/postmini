@@ -480,7 +480,15 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
                 None => idx += 1,
             }
             if opts.delay_ms > 0 && idx < seq.len() {
-                std::thread::sleep(std::time::Duration::from_millis(opts.delay_ms));
+                // in short steps, so that Stop works during a long delay
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(opts.delay_ms);
+                while !cancel.load(Ordering::Relaxed) {
+                    let left = end.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+                }
             }
         }
     }
@@ -517,5 +525,21 @@ mod tests {
             }
         });
         assert_eq!(seen, "0111");
+    }
+
+    #[test]
+    fn stop_interrupts_the_delay() {
+        let mut c = Collection::new("c");
+        c.item = vec![skipped_item("pm.execution.skipRequest();"), skipped_item("pm.execution.skipRequest();")];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            c2.store(true, Ordering::Relaxed);
+        });
+        let t = std::time::Instant::now();
+        let s = run_collection(&c, VarContext::default(), &options(1, 5000), &Settings::default(), None, cancel, |_| {});
+        assert!(s.stopped);
+        assert!(t.elapsed().as_millis() < 2000);
     }
 }
