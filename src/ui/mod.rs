@@ -345,6 +345,7 @@ const CONSOLE_ENTRY: usize = 100_000;
 const CONSOLE_BYTES: usize = 8_000_000;
 const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 /// Pause after a failed save before it is tried again
+const HISTORY_NO_BODY: &str = "The body of this request was too large for the history and was not kept";
 const SAVE_RETRY: Duration = Duration::from_secs(10);
 
 impl App {
@@ -716,7 +717,7 @@ impl App {
         // history
         if let TabKind::Request(r) = &self.tabs[i].kind {
             if !res.exec.skipped {
-                let entry = HistoryEntry {
+                let mut entry = HistoryEntry {
                     id: crate::model::new_id(),
                     time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                     name: r.item.name.clone(),
@@ -725,7 +726,9 @@ impl App {
                     status: res.exec.response.as_ref().map(|r| r.status).unwrap_or(0),
                     time_ms: res.exec.response.as_ref().map(|r| r.timings.total_ms).unwrap_or(0.0),
                     request: r.item.request.clone().unwrap_or_default(),
+                    body_omitted: false,
                 };
+                entry.drop_large_body();
                 self.history.insert(0, entry);
                 let lim = self.settings.history_limit.max(10);
                 self.history.truncate(lim);
@@ -995,7 +998,11 @@ impl App {
                 if let Some(h) = self.history.get(i) {
                     let name = if h.name.is_empty() || h.name == "Untitled Request" { h.url.clone() } else { h.name.clone() };
                     let item = Item::new_request(&name, h.request.clone());
+                    let body_omitted = h.body_omitted;
                     self.new_request_tab(item, None);
+                    if body_omitted {
+                        self.toast(HISTORY_NO_BODY);
+                    }
                 }
             }
             Action::DeleteHistory(i) => {
@@ -1011,7 +1018,11 @@ impl App {
             Action::SaveHistoryTo(i) => {
                 if let Some(h) = self.history.get(i) {
                     let name = if h.name.is_empty() || h.name == "Untitled Request" { h.url.clone() } else { h.name.clone() };
+                    let body_omitted = h.body_omitted;
                     let id = self.new_request_tab(Item::new_request(&name, h.request.clone()), None);
+                    if body_omitted {
+                        self.toast(HISTORY_NO_BODY);
+                    }
                     let ti = self.tab_index(id).unwrap();
                     self.dialog = Some(dialogs::Dialog::save_as(id, &self.tabs[ti]));
                 }

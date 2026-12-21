@@ -23,6 +23,32 @@ pub struct HistoryEntry {
     pub status: u16,
     pub time_ms: f64,
     pub request: Request,
+    /// the body was larger than `HISTORY_BODY_LIMIT` and is not in `request`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_omitted: bool,
+}
+
+/// The history is kept in memory and rewritten at every send, so it does not store large bodies.
+const HISTORY_BODY_LIMIT: usize = 256 * 1024;
+
+impl HistoryEntry {
+    pub fn drop_large_body(&mut self) {
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0 += b.len();
+                // the rest does not have to be serialized to know the answer
+                if self.0 > HISTORY_BODY_LIMIT { Err(std::io::ErrorKind::Other.into()) } else { Ok(b.len()) }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        if self.request.body.as_ref().is_some_and(|b| serde_json::to_writer(Count(0), b).is_err()) {
+            self.request.body = None;
+            self.body_omitted = true;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -261,5 +287,17 @@ mod tests {
     fn names_differing_only_in_case_are_the_same_file() {
         assert!(same_file(Path::new("C:\\d\\ABC.postman_collection.json"), Path::new("C:\\d\\abc.postman_collection.json")));
         assert!(!same_file(Path::new("a.json"), Path::new("b.json")));
+    }
+
+    #[test]
+    fn history_does_not_keep_large_bodies() {
+        let entry = |len: usize| {
+            let mut e = HistoryEntry { request: Request { body: Some(crate::model::Body { mode: "raw".into(), raw: Some("x".repeat(len)), ..Default::default() }), ..Default::default() }, ..Default::default() };
+            e.drop_large_body();
+            e
+        };
+        assert!(entry(200 * 1024).request.body.is_some());
+        let big = entry(1024 * 1024);
+        assert!(big.request.body.is_none() && big.body_omitted);
     }
 }
