@@ -406,37 +406,66 @@ impl WsTab {
     }
 }
 
+/// Messages kept in the list of a WebSocket tab
+const WS_MESSAGES: usize = 2000;
+const WS_BYTES: usize = 32 * 1024 * 1024;
+
+impl WsTab {
+    fn push(&mut self, m: WsMsg) {
+        self.messages.push(m);
+        let mut bytes: usize = 0;
+        let keep = self.messages.iter().rev().take(WS_MESSAGES).take_while(|m| {
+            bytes += m.text.len();
+            bytes <= WS_BYTES
+        });
+        // always keep the newest one
+        let keep = keep.count().max(1);
+        self.messages.drain(..self.messages.len() - keep);
+    }
+    fn system(&mut self, text: String) {
+        self.push(WsMsg { text, incoming: true, time: chrono::Local::now().format("%H:%M:%S").to_string(), system: true });
+    }
+    /// Take the events of the connection; called for every tab, not only for the visible one.
+    pub fn poll(&mut self) {
+        let Some(c) = self.conn.take() else { return };
+        // at most one queue length per frame, so that a flood of messages cannot block the UI
+        for _ in 0..2000 {
+            let Ok(e) = c.rx.try_recv() else { break };
+            match e {
+                crate::ws::WsEvent::Connected(hs) => {
+                    self.connected = true;
+                    self.connecting = false;
+                    self.system(format!("Connected to {}\n{}", self.url, hs.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")));
+                }
+                crate::ws::WsEvent::Message { text, incoming, time } => {
+                    // formatted once here instead of in every frame
+                    let text = widgets::pretty_json(&text).unwrap_or(text);
+                    self.push(WsMsg { text, incoming, time, system: false });
+                }
+                crate::ws::WsEvent::Skipped(n) => self.system(format!("{n} messages were skipped: they arrived faster than they could be shown")),
+                crate::ws::WsEvent::Error(e) => {
+                    self.system(format!("Error: {e}"));
+                    self.connected = false;
+                    self.connecting = false;
+                }
+                crate::ws::WsEvent::Closed(r) => {
+                    self.system(format!("Disconnected: {r}"));
+                    self.connected = false;
+                    self.connecting = false;
+                }
+            }
+        }
+        if self.connected || self.connecting {
+            self.conn = Some(c);
+        }
+    }
+}
+
 fn ws_tab(app: &mut App, i: usize, ui: &mut Ui, _actions: &mut Vec<Action>) {
     let vars = app.var_ctx(None);
     let dark = app.settings.dark;
     let settings = app.settings.clone();
     let TabKind::Ws(t) = &mut app.tabs[i].kind else { return };
-    // poll events
-    if let Some(c) = &t.conn {
-        while let Ok(e) = c.rx.try_recv() {
-            match e {
-                crate::ws::WsEvent::Connected(hs) => {
-                    t.connected = true;
-                    t.connecting = false;
-                    t.messages.push(WsMsg { text: format!("Connected to {}\n{}", t.url, hs.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")), incoming: true, time: chrono::Local::now().format("%H:%M:%S").to_string(), system: true });
-                }
-                crate::ws::WsEvent::Message { text, incoming, time, .. } => t.messages.push(WsMsg { text, incoming, time, system: false }),
-                crate::ws::WsEvent::Error(e) => {
-                    t.messages.push(WsMsg { text: format!("Error: {e}"), incoming: true, time: chrono::Local::now().format("%H:%M:%S").to_string(), system: true });
-                    t.connected = false;
-                    t.connecting = false;
-                }
-                crate::ws::WsEvent::Closed(r) => {
-                    t.messages.push(WsMsg { text: format!("Disconnected: {r}"), incoming: true, time: chrono::Local::now().format("%H:%M:%S").to_string(), system: true });
-                    t.connected = false;
-                    t.connecting = false;
-                }
-            }
-        }
-        if !t.connected && !t.connecting {
-            t.conn = None;
-        }
-    }
     ui.horizontal(|ui| {
         ui.label(RichText::new("WS").strong().color(method_color("WS")));
         ui.add_sized([160.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut t.name).hint_text("Name"));
@@ -515,8 +544,7 @@ fn ws_tab(app: &mut App, i: usize, ui: &mut Ui, _actions: &mut Vec<Action>) {
                 };
                 ui.label(RichText::new(arrow).strong().color(col));
                 ui.label(RichText::new(&m.time).small().monospace().weak());
-                let text = if !m.system { widgets::pretty_json(&m.text).unwrap_or_else(|| m.text.clone()) } else { m.text.clone() };
-                ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
+                ui.add(egui::Label::new(RichText::new(m.text.as_str()).monospace()).selectable(true));
             });
             ui.separator();
         }

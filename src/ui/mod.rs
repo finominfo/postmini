@@ -563,6 +563,9 @@ impl App {
     fn poll(&mut self) {
         let mut finished: Vec<(usize, SendResult)> = vec![];
         for (i, t) in self.tabs.iter_mut().enumerate() {
+            if let TabKind::Ws(w) = &mut t.kind {
+                w.poll();
+            }
             if let TabKind::Request(r) = &mut t.kind {
                 if let Some((rx, _)) = &r.inflight {
                     if let Ok(res) = rx.try_recv() {
@@ -1687,5 +1690,25 @@ mod tests {
                 frame(&mut app, &ctx, 700.0, h);
             }
         }
+    }
+
+    #[test]
+    fn websocket_messages_are_bounded_and_read_in_the_background() {
+        let (mut app, ctx) = test_app();
+        let (tx, rx) = std::sync::mpsc::sync_channel(10_000);
+        let mut w = WsTab::new();
+        w.conn = Some(crate::ws::WsConn { tx: std::sync::mpsc::channel().0, rx });
+        w.connected = true;
+        app.push_tab(TabKind::Ws(Box::new(w)));
+        app.active = 0;
+        for i in 0..5000 {
+            tx.send(crate::ws::WsEvent::Message { text: format!("{{\"i\":{i}}}"), incoming: true, time: String::new() }).unwrap();
+        }
+        for _ in 0..5 {
+            frame(&mut app, &ctx, 1280.0, 800.0);
+        }
+        let TabKind::Ws(w) = &app.tabs[1].kind else { panic!() };
+        assert!(w.messages.len() > 1000 && w.messages.len() <= 2000, "{}", w.messages.len());
+        assert!(w.messages.last().unwrap().text.contains("4999"));
     }
 }
