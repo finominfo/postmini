@@ -248,10 +248,18 @@ pub fn parse_url(raw: &str, encode: bool) -> Result<ParsedUrl, String> {
     if host.is_empty() {
         return Err("URL has no host".into());
     }
+    if host.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err(format!("Invalid host: {host:?}"));
+    }
     if host.contains("{{") {
         return Err(format!("Unresolved variable in host: {host}"));
     }
-    Ok(ParsedUrl { scheme, userinfo, host: host.to_lowercase(), port, port_explicit: explicit, target: if encode { encode_target(&target) } else { target } })
+    Ok(ParsedUrl { scheme, userinfo, host: host.to_lowercase(), port, port_explicit: explicit, target: if encode { encode_target(&target) } else { escape_control(&target) } })
+}
+
+/// Even without URL encoding a line break must not end the request line: it could inject headers.
+fn escape_control(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_control() { format!("%{:02X}", c as u32) } else { c.to_string() }).collect()
 }
 
 // ------------------------------------------------------------------ TLS
@@ -1032,6 +1040,10 @@ impl From<&str> for ExchangeError {
 /// Execute a single HTTP exchange (no redirects)
 fn exchange(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline) -> Result<HttpResponse, String> {
     let u = parse_url(&req.url, !opts.disable_url_encoding)?;
+    // the method can come from a variable too
+    if req.method.is_empty() || !req.method.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(format!("Invalid HTTP method: {:?}", req.method));
+    }
     let start = Instant::now();
     let key = pool_key(&u, opts);
     while let Some(conn) = pool_take(&key) {
@@ -1595,5 +1607,18 @@ mod tests {
             let _ = tx.send(execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions { timeout_ms: 500, ..Default::default() }).is_err());
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(4)), Ok(true));
+    }
+
+    #[test]
+    fn unencoded_url_and_method_cannot_inject_headers() {
+        let (port, _) = serve("127.0.0.1:0", |_, head| {
+            let n = head.lines().filter(|l| l.to_lowercase().starts_with("x-evil")).count();
+            Some(format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}").into_bytes())
+        });
+        let opts = HttpOptions { disable_url_encoding: true, ..Default::default() };
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/a?x=1 HTTP/1.1\r\nX-Evil: 1\r\nX-B: 1"), headers: vec![], body: vec![] }, &opts).unwrap();
+        assert_eq!(r.text(), "0");
+        let r = execute(&HttpRequest { method: "GET / HTTP/1.1\r\nX-Evil: 1\r\nX-B:".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &opts);
+        assert!(r.is_err() || r.unwrap().text() == "0");
     }
 }
