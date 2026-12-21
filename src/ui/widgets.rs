@@ -556,6 +556,8 @@ pub fn virtual_text(ui: &mut Ui, idx: &TextIndex, dark: bool, filter: &str, wrap
     });
 }
 
+const MAX_INDENT: usize = 40;
+
 /// Pretty-print JSON without building a value tree (O(n), one output allocation).
 pub fn pretty_json(s: &str) -> Option<String> {
     let s = s.trim_start_matches('\u{feff}');
@@ -566,7 +568,8 @@ pub fn pretty_json(s: &str) -> Option<String> {
     let mut i = 0;
     let nl = |out: &mut Vec<u8>, n: usize| {
         out.push(b'\n');
-        for _ in 0..n {
+        // deeper levels are not indented further: the output would grow with the square of the depth
+        for _ in 0..n.min(MAX_INDENT) {
             out.extend_from_slice(b"  ");
         }
     };
@@ -635,7 +638,7 @@ pub fn pretty_xml(s: &str) -> String {
                 if closing && !out.ends_with('\n') {
                     out.push_str(t);
                 } else {
-                    out.push_str(&"  ".repeat(depth.max(0) as usize));
+                    out.push_str(&"  ".repeat(depth.clamp(0, MAX_INDENT as i32) as usize));
                     out.push_str(t);
                     out.push('\n');
                 }
@@ -644,7 +647,7 @@ pub fn pretty_xml(s: &str) -> String {
             if closing {
                 depth -= 1;
                 if out.ends_with('\n') {
-                    out.push_str(&"  ".repeat(depth.max(0) as usize));
+                    out.push_str(&"  ".repeat(depth.clamp(0, MAX_INDENT as i32) as usize));
                 }
                 out.push_str(tag);
                 out.push('\n');
@@ -652,7 +655,7 @@ pub fn pretty_xml(s: &str) -> String {
                 if !out.ends_with('\n') && !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(&"  ".repeat(depth.max(0) as usize));
+                out.push_str(&"  ".repeat(depth.clamp(0, MAX_INDENT as i32) as usize));
                 out.push_str(tag);
                 // keep short text content inline: <a>text</a>
                 let after = &rest[end..];
@@ -696,5 +699,13 @@ mod tests {
         assert!(super::pretty_json("{bad").is_none());
         let idx = super::TextIndex::new("a\r\nbb\n\nc".into(), super::Lang::Plain);
         assert_eq!((idx.len(), idx.line(0), idx.line(1), idx.line(2), idx.line(3)), (4, "a", "bb", "", "c"));
+    }
+
+    #[test]
+    fn deep_nesting_does_not_explode() {
+        let n = 20_000;
+        let s = format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(super::pretty_json(&s).unwrap().len() < 100 * 2 * n);
+        assert!(super::pretty_xml(&"<p>".repeat(n)).len() < 400 * n);
     }
 }
