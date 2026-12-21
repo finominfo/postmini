@@ -669,13 +669,12 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
     let env_name = app.active_env().map(|e| e.name.clone()).unwrap_or_else(|| "No Environment".into());
     let TabKind::Runner(t) = &app.tabs[i].kind else { return };
     let cid = t.coll_id.clone();
-    let coll = app.coll(&cid).cloned();
     let vars = app.var_ctx(Some(&cid));
-    let settings = app.settings.clone();
-    let jar = app.jar.clone();
-    let env_id = app.active_env.clone();
-    let TabKind::Runner(t) = &mut app.tabs[i].kind else { return };
-    let Some(coll) = coll else {
+    // borrowed, not cloned: this runs in every frame, and a collection with examples can be large
+    let App { tabs, collections, settings, jar, active_env, .. } = app;
+    let env_id = active_env.clone();
+    let TabKind::Runner(t) = &mut tabs[i].kind else { return };
+    let Some(coll) = collections.iter().find(|c| c.id() == cid) else {
         ui.label("Collection not found");
         return;
     };
@@ -793,7 +792,7 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
                     t.selection.iter_mut().for_each(|s| s.3 = false);
                 }
                 if ui.small_button("Reset").clicked() {
-                    t.init_selection(&coll);
+                    t.init_selection(coll);
                 }
             });
             let n = t.selection.len();
