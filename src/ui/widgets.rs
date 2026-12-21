@@ -473,6 +473,18 @@ pub struct TextIndex {
     pub text: String,
     starts: Vec<u32>,
     pub lang: Option<Lang>,
+    view: std::cell::RefCell<TextView>,
+}
+
+/// Results that are the same in every frame until the filter or the width changes
+#[derive(Default, Clone)]
+struct TextView {
+    filter: String,
+    /// lines that contain `filter`, when it is not empty
+    found: Vec<u32>,
+    /// heights of the wrapped lines at `width`
+    heights: Vec<f32>,
+    width: f32,
 }
 
 impl TextIndex {
@@ -485,7 +497,7 @@ impl TextIndex {
             }
         }
         starts.shrink_to_fit();
-        TextIndex { text, starts, lang: Some(lang) }
+        TextIndex { text, starts, lang: Some(lang), view: Default::default() }
     }
     pub fn len(&self) -> usize {
         self.starts.len()
@@ -517,11 +529,17 @@ pub fn virtual_text(ui: &mut Ui, idx: &TextIndex, dark: bool, filter: &str, wrap
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let p = palette(dark);
     let lang = idx.lang.unwrap_or(Lang::Plain);
-    let filter_l = filter.to_lowercase();
-    // only materialize an index list when filtering (no per-frame allocation otherwise)
-    let filtered: Option<Vec<u32>> = if filter.is_empty() { None } else { Some((0..idx.len()).filter(|&i| idx.line(i).to_lowercase().contains(&filter_l)).map(|i| i as u32).collect()) };
-    let count = filtered.as_ref().map(|v| v.len()).unwrap_or(idx.len());
-    let at = |vi: usize| -> usize { filtered.as_ref().map(|v| v[vi] as usize).unwrap_or(vi) };
+    let filter = filter.to_lowercase();
+    let mut view = idx.view.borrow_mut();
+    let TextView { filter: old, found, heights, width } = &mut *view;
+    if *old != filter {
+        *found = if filter.is_empty() { vec![] } else { (0..idx.len()).filter(|&i| idx.line(i).to_lowercase().contains(&filter)).map(|i| i as u32).collect() };
+        *old = filter;
+        heights.clear();
+    }
+    let found = if old.is_empty() { None } else { Some(&*found) };
+    let count = found.map(|v| v.len()).unwrap_or(idx.len());
+    let at = |vi: usize| -> usize { found.map(|v| v[vi] as usize).unwrap_or(vi) };
     let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font)) + 1.0;
     let digits = format!("{}", idx.len()).len().max(2);
     let mut sa = egui::ScrollArea::both().auto_shrink([false, false]).id_salt("vtext");
@@ -532,9 +550,18 @@ pub fn virtual_text(ui: &mut Ui, idx: &TextIndex, dark: bool, filter: &str, wrap
         sa = sa.vertical_scroll_offset(l as f32 * row_h);
     }
     if wrap {
-        // wrapped mode: non-virtual but cheap enough for moderate sizes
-        sa.show(ui, |ui| {
-            for vi in 0..count.min(WRAP_LINES) {
+        let shown = count.min(WRAP_LINES);
+        let w = ui.available_width() - 50.0;
+        if heights.len() != shown || (w - *width).abs() > 0.5 {
+            *width = w;
+            let gap = ui.spacing().item_spacing.y;
+            *heights = (0..shown).map(|vi| super::list::text_height(ui, display_line(idx.line(at(vi))).0, w) + gap).collect();
+        }
+        if count > shown {
+            ui.label(RichText::new(format!("The first {shown} of {count} lines (turn off Wrap to see all)")).weak());
+        }
+        super::list::virtual_rows(ui, sa, heights, |ui, vi| {
+            {
                 let i = at(vi);
                 let mut job = LayoutJob::default();
                 job.wrap.max_width = ui.available_width() - 50.0;
@@ -545,9 +572,6 @@ pub fn virtual_text(ui: &mut Ui, idx: &TextIndex, dark: bool, filter: &str, wrap
                     job.append(" …", 0.0, fmt(&font, p.comment));
                 }
                 ui.add(egui::Label::new(job).selectable(true));
-            }
-            if count > WRAP_LINES {
-                ui.label(RichText::new(format!("… {} more lines (turn off Wrap to see them)", count - WRAP_LINES)).weak());
             }
         });
         return;
@@ -570,8 +594,8 @@ pub fn virtual_text(ui: &mut Ui, idx: &TextIndex, dark: bool, filter: &str, wrap
 }
 
 const MAX_INDENT: usize = 40;
-/// Lines shown when wrapping is on; that view lays out every line
-const WRAP_LINES: usize = 20_000;
+/// Lines shown when wrapping is on; the heights of all of them are added up in every frame
+const WRAP_LINES: usize = 200_000;
 
 /// Pretty-print JSON without building a value tree (O(n), one output allocation).
 pub fn pretty_json(s: &str) -> Option<String> {

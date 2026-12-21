@@ -221,7 +221,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         None => None,
     };
     let vars = VarContext { environment: Scope::from_env(&env), env_name: env.name.clone(), globals: Scope::from_env(&globals), collection: Scope::from_vars(&coll.variable), ..Default::default() };
-    let opts = RunOptions { iterations, delay_ms: delay, data, bail, selected: None, folder: folder_path };
+    let opts = RunOptions { iterations, delay_ms: delay, data, bail, selected: None, folder: folder_path, keep: if json_export.is_some() || junit_export.is_some() { runner::Keep::All } else { runner::Keep::Failed } };
     let jar = Some(crate::http::new_jar());
     if !silent {
         println!("postmini\n\n{}", coll.info.name);
@@ -345,7 +345,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     if suppress_exit_code {
         return Ok(0);
     }
-    Ok(if summary.tests_failed > 0 || summary.failed_requests > 0 || summary.results.iter().any(|r| r.error.is_some()) { 1 } else { 0 })
+    Ok(if summary.tests_failed > 0 || summary.failed_requests > 0 || summary.has_errors { 1 } else { 0 })
 }
 
 #[cfg(test)]

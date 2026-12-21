@@ -379,6 +379,16 @@ pub struct RunOptions {
     pub selected: Option<Vec<String>>,
     /// run only within this folder path
     pub folder: Option<Vec<usize>>,
+    /// which results are collected in the summary; the callback gets all of them
+    pub keep: Keep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keep {
+    All,
+    /// only those with an error or a failed test
+    Failed,
+    None,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -397,6 +407,12 @@ pub struct ItemResult {
     pub skipped: bool,
 }
 
+impl ItemResult {
+    pub fn is_failed(&self) -> bool {
+        self.error.is_some() || self.tests.iter().any(|t| !t.passed && !t.skipped)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunSummary {
     pub iterations: usize,
@@ -409,6 +425,9 @@ pub struct RunSummary {
     pub avg_response_ms: f64,
     pub results: Vec<ItemResult>,
     pub stopped: bool,
+    /// at least one request ended with an error
+    #[serde(skip)]
+    pub has_errors: bool,
 }
 
 pub enum RunEvent {
@@ -454,7 +473,9 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
             }
             let (path, item) = &seq[idx];
             let loc = Location { collection: Some(coll), path: path.clone() };
-            let ex = execute_item(item, &loc, &mut vars, settings, jar.clone(), &IterInfo { iteration: iter, count: iterations });
+            let mut ex = execute_item(item, &loc, &mut vars, settings, jar.clone(), &IterInfo { iteration: iter, count: iterations });
+            let (passed, failed) = (ex.passed(), ex.failed());
+            let skipped = ex.tests.iter().filter(|t| t.skipped).count();
             let r = ItemResult {
                 iteration: iter,
                 name: item.name.clone(),
@@ -465,7 +486,7 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
                 reason: ex.response.as_ref().map(|r| r.reason.clone()).unwrap_or_default(),
                 time_ms: ex.response.as_ref().map(|r| r.timings.total_ms).unwrap_or(0.0),
                 size: ex.response.as_ref().map(|r| r.size_total()).unwrap_or(0),
-                tests: ex.tests.clone(),
+                tests: std::mem::take(&mut ex.tests),
                 error: ex.error.clone().or_else(|| if ex.script_errors.is_empty() { None } else { Some(ex.script_errors.join("; ")) }),
                 skipped: ex.skipped,
             };
@@ -473,16 +494,20 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
             if r.error.is_some() && ex.response.is_none() && !ex.skipped {
                 summary.failed_requests += 1;
             }
-            summary.tests_passed += ex.passed();
-            summary.tests_failed += ex.failed();
-            summary.tests_skipped += ex.tests.iter().filter(|t| t.skipped).count();
+            summary.tests_passed += passed;
+            summary.tests_failed += failed;
+            summary.tests_skipped += skipped;
+            summary.has_errors |= r.error.is_some();
             if ex.response.is_some() {
                 total_resp += r.time_ms;
                 responses += 1;
             }
-            let bail_now = opts.bail && (r.error.is_some() || ex.failed() > 0);
-            cb(RunEvent::Item(r.clone(), ex.console.clone()));
-            summary.results.push(r);
+            let bail_now = opts.bail && r.is_failed();
+            // a run can have millions of requests: nothing is kept that nobody needs
+            if opts.keep == Keep::All || (opts.keep == Keep::Failed && r.is_failed()) {
+                summary.results.push(r.clone());
+            }
+            cb(RunEvent::Item(r, ex.console));
             if bail_now {
                 summary.stopped = true;
                 break 'outer;
@@ -532,7 +557,7 @@ mod tests {
         it
     }
     fn options(iterations: usize, delay_ms: u64) -> RunOptions {
-        RunOptions { iterations, delay_ms, data: vec![], bail: false, selected: None, folder: None }
+        RunOptions { iterations, delay_ms, data: vec![], bail: false, selected: None, folder: None, keep: Keep::All }
     }
     /// newman: iterations beyond the data file reuse its last row
     #[test]
@@ -580,5 +605,16 @@ mod tests {
         c.item = vec![Item::new_request("a", Request { url: Url::from_raw(&format!("http://127.0.0.1:{port}/")), ..Default::default() }), skipped_item("pm.execution.skipRequest();")];
         let s = run_collection(&c, VarContext::default(), &options(1, 0), &Settings { proxy_mode: "none".into(), ..Default::default() }, None, Arc::new(Cancel::default()), |_| {});
         assert!(s.avg_response_ms >= 55.0, "{}", s.avg_response_ms);
+    }
+
+    #[test]
+    fn summary_keeps_only_what_is_needed() {
+        let mut c = Collection::new("c");
+        c.item = vec![skipped_item("pm.test('ok', function () {}); pm.execution.skipRequest();"), skipped_item("pm.test('no', function () { throw new Error('e'); }); pm.execution.skipRequest();"), skipped_item("throw new Error('broken');")];
+        for (keep, n) in [(Keep::All, 9), (Keep::Failed, 6), (Keep::None, 0)] {
+            let mut seen = 0;
+            let s = run_collection(&c, VarContext::default(), &RunOptions { keep, ..options(3, 0) }, &Settings::default(), None, Arc::new(Cancel::default()), |e| seen += usize::from(matches!(e, RunEvent::Item(..))));
+            assert_eq!((s.results.len(), seen, s.requests, s.tests_passed, s.tests_failed, s.has_errors), (n, 9, 9, 3, 3, true));
+        }
     }
 }

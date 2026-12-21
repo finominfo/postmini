@@ -4,6 +4,7 @@
 
 mod dialogs;
 mod files;
+mod list;
 mod request;
 mod response;
 mod sidebar;
@@ -275,7 +276,7 @@ pub struct App {
     pub filter: String,
     pub expanded: HashSet<String>,
     pub dialog: Option<dialogs::Dialog>,
-    pub console: Vec<ConsoleEntry>,
+    pub console: list::Log<ConsoleEntry>,
     pub show_console: bool,
     pub console_filter: String,
     pub mocks: Vec<(String, String, MockServer)>,
@@ -352,6 +353,7 @@ fn icon() -> egui::IconData {
     egui::IconData { rgba, width: n as u32, height: n as u32 }
 }
 
+const CONSOLE_ENTRIES: usize = 3000;
 /// Longest text kept per console entry, and for all of them together
 const CONSOLE_ENTRY: usize = 100_000;
 const CONSOLE_BYTES: usize = 8_000_000;
@@ -361,6 +363,19 @@ const HISTORY_NO_BODY: &str = "The body of this request was too large for the hi
 const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Pause after a failed save before it is tried again
 const SAVE_RETRY: Duration = Duration::from_secs(10);
+
+/// console.log of a whole response is common: keep the entries, but not megabytes of each
+fn shorten(e: &mut ConsoleEntry) {
+    if e.text.len() > CONSOLE_ENTRY {
+        e.text = crate::runner::truncate(&e.text, CONSOLE_ENTRY);
+    }
+}
+
+impl list::Text for ConsoleEntry {
+    fn text(&self) -> &str {
+        &self.text
+    }
+}
 
 impl App {
     fn new(store: Store, settings: Settings, ctx: &egui::Context) -> Self {
@@ -386,7 +401,7 @@ impl App {
             filter: String::new(),
             expanded: state.expanded.into_iter().collect(),
             dialog: None,
-            console: vec![],
+            console: list::Log::new(CONSOLE_ENTRIES, CONSOLE_BYTES),
             show_console: false,
             console_filter: String::new(),
             mocks: vec![],
@@ -516,16 +531,8 @@ impl App {
     }
 
     pub fn log(&mut self, mut e: ConsoleEntry) {
-        // console.log of a whole response is common: keep the entries, but not megabytes of each
-        if e.text.len() > CONSOLE_ENTRY {
-            e.text = crate::runner::truncate(&e.text, CONSOLE_ENTRY);
-        }
+        shorten(&mut e);
         self.console.push(e);
-        let bytes: usize = self.console.iter().map(|c| c.text.len()).sum();
-        if self.console.len() > 3000 || bytes > CONSOLE_BYTES {
-            let n = (self.console.len() / 6).max(1);
-            self.console.drain(0..n);
-        }
     }
 
     // ------------------------------------------------------------ persistence
@@ -1634,12 +1641,8 @@ impl App {
             });
         });
         ui.separator();
-        let f = self.console_filter.to_lowercase();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            for (i, e) in self.console.iter().enumerate() {
-                if !f.is_empty() && !e.text.to_lowercase().contains(&f) {
-                    continue;
-                }
+        self.console.show(ui, &self.console_filter, |ui, i, e| {
+            {
                 let color = match e.level.as_str() {
                     "error" => Color32::from_rgb(0xec, 0x5b, 0x56),
                     "warn" => Color32::from_rgb(0xf0, 0xb0, 0x3e),
@@ -1881,7 +1884,7 @@ impl App {
         // in-flight requests: animate spinner at a low frame rate only while waiting
         let busy = self.tabs.iter().any(|t| match &t.kind {
             TabKind::Request(r) => r.inflight.is_some() || r.oauth_busy.is_some(),
-            TabKind::Runner(r) => r.rx.is_some(),
+            TabKind::Runner(r) => r.feed.is_some(),
             _ => false,
         });
         if busy {
@@ -1963,7 +1966,7 @@ mod tests {
         }
         let TabKind::Ws(w) = &app.tabs[1].kind else { panic!() };
         assert!(w.messages.len() > 1000 && w.messages.len() <= 2000, "{}", w.messages.len());
-        assert!(w.messages.last().unwrap().text.contains("4999"));
+        assert!(w.messages.iter().next_back().unwrap().text.contains("4999"));
     }
 
     fn result_of(app: &App, coll: &str, set: &[(&str, &str)]) -> SendResult {
@@ -2238,19 +2241,19 @@ mod tests {
         let (mut app, ctx) = test_app();
         let cid = add_collection(&mut app, vec![]);
         let mut t = RunnerTab::new(&cid, None);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let feed = Arc::new(std::sync::Mutex::new(tabs::Feed::default()));
         let before = app.var_ctx(Some(&cid));
         let mut after = before.clone();
         after.globals.set("g", "1".into());
-        tx.send(tabs::RunMsg::Item(Default::default(), vec![])).unwrap();
-        tx.send(tabs::RunMsg::Done(Default::default(), Box::new(after))).unwrap();
-        t.rx = Some(rx);
+        feed.lock().unwrap().add(crate::runner::RunEvent::Item(Default::default(), vec![]));
+        feed.lock().unwrap().add(crate::runner::RunEvent::Done(Default::default(), after));
+        t.feed = Some(feed);
         t.vars_before = Some(before);
         app.push_tab(TabKind::Runner(Box::new(t)));
         app.active = 0;
         frame(&mut app, &ctx, 1280.0, 800.0);
         let TabKind::Runner(t) = &app.tabs[1].kind else { panic!() };
-        assert!(t.rx.is_none() && t.summary.is_some() && t.results.len() == 1);
+        assert!(t.feed.is_none() && t.summary.is_some() && t.results.requests == 1);
         assert!(app.globals.values.iter().any(|v| v.key == "g"));
     }
     #[test]
@@ -2258,10 +2261,10 @@ mod tests {
         let (mut app, ctx) = test_app();
         let cid = add_collection(&mut app, vec![]);
         let mut t = RunnerTab::new(&cid, None);
-        t.rx = Some(std::sync::mpsc::channel().1);
+        t.feed = Some(Default::default());
         app.push_tab(TabKind::Runner(Box::new(t)));
         frame(&mut app, &ctx, 1280.0, 800.0);
-        assert!(matches!(&app.tabs[1].kind, TabKind::Runner(t) if t.rx.is_none()));
+        assert!(matches!(&app.tabs[1].kind, TabKind::Runner(t) if t.feed.is_none()));
     }
 
     #[test]

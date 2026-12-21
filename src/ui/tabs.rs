@@ -1,5 +1,4 @@
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use egui::{Color32, RichText, Ui};
 use serde_json::Value;
@@ -404,15 +403,21 @@ pub struct WsTab {
     pub conn: Option<crate::ws::WsConn>,
     pub connected: bool,
     pub connecting: bool,
-    pub messages: Vec<WsMsg>,
+    pub messages: super::list::Log<WsMsg>,
     pub compose: String,
     pub show_headers: bool,
     pub filter: String,
 }
 
+impl super::list::Text for WsMsg {
+    fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 impl WsTab {
     pub fn new() -> Self {
-        WsTab { name: String::new(), url: String::new(), headers: vec![], bulk: false, bulk_text: String::new(), conn: None, connected: false, connecting: false, messages: vec![], compose: String::new(), show_headers: false, filter: String::new() }
+        WsTab { name: String::new(), url: String::new(), headers: vec![], bulk: false, bulk_text: String::new(), conn: None, connected: false, connecting: false, messages: super::list::Log::new(WS_MESSAGES, WS_BYTES), compose: String::new(), show_headers: false, filter: String::new() }
     }
 }
 
@@ -421,19 +426,8 @@ const WS_MESSAGES: usize = 2000;
 const WS_BYTES: usize = 32 * 1024 * 1024;
 
 impl WsTab {
-    fn push(&mut self, m: WsMsg) {
-        self.messages.push(m);
-        let mut bytes: usize = 0;
-        let keep = self.messages.iter().rev().take(WS_MESSAGES).take_while(|m| {
-            bytes += m.text.len();
-            bytes <= WS_BYTES
-        });
-        // always keep the newest one
-        let keep = keep.count().max(1);
-        self.messages.drain(..self.messages.len() - keep);
-    }
     fn system(&mut self, text: String) {
-        self.push(WsMsg { text, incoming: true, time: chrono::Local::now().format("%H:%M:%S").to_string(), system: true });
+        self.messages.push(WsMsg { text, incoming: true, time: chrono::Local::now().format("%H:%M:%S").to_string(), system: true });
     }
     /// Take the events of the connection; called for every tab, not only for the visible one.
     pub fn poll(&mut self) {
@@ -450,7 +444,7 @@ impl WsTab {
                 crate::ws::WsEvent::Message { text, incoming, time } => {
                     // formatted once here instead of in every frame
                     let text = widgets::pretty_json(&text).unwrap_or(text);
-                    self.push(WsMsg { text, incoming, time, system: false });
+                    self.messages.push(WsMsg { text, incoming, time, system: false });
                 }
                 crate::ws::WsEvent::Skipped(n) => self.system(format!("{n} messages were skipped: they arrived faster than they could be shown")),
                 crate::ws::WsEvent::Error(e) => {
@@ -538,12 +532,8 @@ fn ws_tab(app: &mut App, i: usize, ui: &mut Ui, _actions: &mut Vec<Action>) {
         }
     });
     ui.separator();
-    let f = t.filter.to_lowercase();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-        for m in &t.messages {
-            if !f.is_empty() && !m.text.to_lowercase().contains(&f) {
-                continue;
-            }
+    t.messages.show(ui, &t.filter, |ui, _, m| {
+        {
             ui.horizontal_wrapped(|ui| {
                 let (arrow, col) = if m.system {
                     ("●", Color32::GRAY)
@@ -563,10 +553,106 @@ fn ws_tab(app: &mut App, i: usize, ui: &mut Ui, _actions: &mut Vec<Action>) {
 
 // ------------------------------------------------------------------ runner tab
 
-pub enum RunMsg {
-    Iter(usize),
-    Item(Box<ItemResult>, Vec<ConsoleEntry>),
-    Done(Box<RunSummary>, Box<VarContext>),
+/// Results listed in a runner tab; after that only failed ones, up to the second limit
+const RUN_RESULTS: usize = 5_000;
+const RUN_FAILURES: usize = 10_000;
+/// Longest error message kept per result and test
+const RUN_ERROR: usize = 10_000;
+
+/// Counts all results of a run, and keeps a limited number of them for the list.
+#[derive(Default)]
+pub struct Results {
+    pub list: Vec<ItemResult>,
+    pub requests: usize,
+    pub passed: usize,
+    pub failed: usize,
+    /// measured heights of the listed rows
+    heights: Vec<f32>,
+    width: f32,
+    /// rows shown with the current filter, up to `searched`
+    shown: Vec<u32>,
+    shown_filter: u8,
+    searched: usize,
+}
+
+impl Results {
+    pub fn add(&mut self, mut r: ItemResult) {
+        self.requests += 1;
+        self.passed += r.tests.iter().filter(|t| t.passed && !t.skipped).count();
+        self.failed += r.tests.iter().filter(|t| !t.passed && !t.skipped).count();
+        if self.list.len() < if r.is_failed() { RUN_FAILURES } else { RUN_RESULTS } {
+            for e in r.tests.iter_mut().filter_map(|t| t.error.as_mut()).chain(r.error.as_mut()) {
+                if e.len() > RUN_ERROR {
+                    *e = crate::runner::truncate(e, RUN_ERROR);
+                }
+            }
+            self.list.push(r);
+        }
+    }
+    /// `add` also gets whether an iteration starts with this row
+    fn show(&mut self, ui: &mut Ui, filter: u8, running: bool, mut add: impl FnMut(&mut Ui, &ItemResult, bool)) {
+        let width = ui.available_width();
+        if (width - self.width).abs() > 0.5 || filter != self.shown_filter {
+            (self.width, self.shown_filter, self.searched) = (width, filter, 0);
+            self.shown.clear();
+            self.heights.clear();
+        }
+        let line = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+        for (i, r) in self.list.iter().enumerate().skip(self.searched) {
+            if filter == 0 || (filter == 2) == r.is_failed() {
+                self.shown.push(i as u32);
+                self.heights.push(line * (r.tests.len() + 3) as f32);
+            }
+        }
+        self.searched = self.list.len();
+        let (list, shown) = (&self.list, &self.shown);
+        let area = egui::ScrollArea::vertical().id_salt("runres").auto_shrink([false, false]).stick_to_bottom(running);
+        super::list::virtual_rows(ui, area, &mut self.heights, |ui, k| {
+            let r = &list[shown[k] as usize];
+            add(ui, r, k == 0 || list[shown[k - 1] as usize].iteration != r.iteration);
+        });
+    }
+    fn merge(&mut self, new: Results) {
+        self.requests += new.requests;
+        self.passed += new.passed;
+        self.failed += new.failed;
+        for r in new.list {
+            if self.list.len() < if r.is_failed() { RUN_FAILURES } else { RUN_RESULTS } {
+                self.list.push(r);
+            }
+        }
+    }
+}
+
+/// What has happened since the last frame. The size is limited: the window may not be drawn for a
+/// long time, for example while it is minimized, and the run does not wait for it.
+pub struct Feed {
+    iteration: usize,
+    results: Results,
+    console: super::list::Log<ConsoleEntry>,
+    done: Option<Box<(RunSummary, VarContext)>>,
+}
+
+impl Default for Feed {
+    fn default() -> Self {
+        Feed { iteration: 0, results: Results::default(), console: super::list::Log::new(super::CONSOLE_ENTRIES, super::CONSOLE_BYTES), done: None }
+    }
+}
+
+impl Feed {
+    pub fn add(&mut self, ev: RunEvent) {
+        match ev {
+            RunEvent::IterationStart(i) => self.iteration = i,
+            RunEvent::Item(r, console) => {
+                self.results.add(r);
+                for mut c in console {
+                    super::shorten(&mut c);
+                    self.console.push(c);
+                }
+            }
+            RunEvent::Done(s, v) => self.done = Some(Box::new((s, v))),
+        }
+    }
 }
 
 pub struct RunnerTab {
@@ -580,9 +666,10 @@ pub struct RunnerTab {
     pub bail: bool,
     pub persist: bool,
     pub selection: Vec<(String, String, String, bool)>,
-    pub rx: Option<Receiver<RunMsg>>,
+    /// shared with the thread of the run, None when no run is active
+    pub feed: Option<Arc<Mutex<Feed>>>,
     pub cancel: Arc<crate::http::Cancel>,
-    pub results: Vec<ItemResult>,
+    pub results: Results,
     pub summary: Option<RunSummary>,
     pub iter: usize,
     pub filter: u8,
@@ -593,7 +680,7 @@ pub struct RunnerTab {
 
 impl RunnerTab {
     pub fn new(cid: &str, folder: Option<String>) -> Self {
-        RunnerTab { coll_id: cid.into(), folder, iterations: 1, delay: 0, data_path: String::new(), data: vec![], data_err: String::new(), bail: false, persist: true, selection: vec![], rx: None, cancel: Arc::new(crate::http::Cancel::default()), results: vec![], summary: None, iter: 0, filter: 0, started: None, vars_before: None, env_id: None }
+        RunnerTab { coll_id: cid.into(), folder, iterations: 1, delay: 0, data_path: String::new(), data: vec![], data_err: String::new(), bail: false, persist: true, selection: vec![], feed: None, cancel: Arc::new(crate::http::Cancel::default()), results: Results::default(), summary: None, iter: 0, filter: 0, started: None, vars_before: None, env_id: None }
     }
     pub fn init_selection(&mut self, c: &Collection) {
         let fpath = self.folder.as_ref().and_then(|f| c.find_path_by_id(f));
@@ -613,35 +700,23 @@ impl RunnerTab {
 
 /// Take the results of a run; called for every runner tab, not only for the visible one.
 pub fn poll_runner(app: &mut App, i: usize) {
-    let mut console: Vec<ConsoleEntry> = vec![];
+    let mut console = None;
     let mut ended = false;
-    let mut done: Option<(RunSummary, VarContext)> = None;
+    let mut done = None;
     if let TabKind::Runner(t) = &mut app.tabs[i].kind {
-        if let Some(rx) = &t.rx {
-            loop {
-                let m = match rx.try_recv() {
-                    Ok(m) => m,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        // the thread ended without a summary
-                        ended = done.is_none();
-                        break;
-                    }
-                };
-                match m {
-                    RunMsg::Iter(n) => t.iter = n,
-                    RunMsg::Item(r, cons) => {
-                        t.results.push(*r);
-                        for c in cons {
-                            console.push(c);
-                        }
-                    }
-                    RunMsg::Done(s, v) => done = Some((*s, *v)),
-                }
-            }
+        if let Some(feed) = &t.feed {
+            // checked first: what the thread added before it ended is taken below
+            let alone = Arc::strong_count(feed) == 1;
+            let new = std::mem::take(&mut *feed.lock().unwrap_or_else(|e| e.into_inner()));
+            t.iter = t.iter.max(new.iteration);
+            t.results.merge(new.results);
+            console = Some(new.console);
+            done = new.done.map(|d| *d);
+            // the thread ended without a summary
+            ended = alone && done.is_none();
         }
         if done.is_some() || ended {
-            t.rx = None;
+            t.feed = None;
         }
     }
     if let Some((s, v)) = done {
@@ -658,7 +733,7 @@ pub fn poll_runner(app: &mut App, i: usize) {
             }
         }
     }
-    console.into_iter().for_each(|c| app.log(c));
+    console.into_iter().flat_map(|c| c.into_items()).for_each(|c| app.log(c));
     if ended {
         app.error("Internal error: the run ended unexpectedly");
     }
@@ -677,7 +752,7 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.label("Collection not found");
         return;
     };
-    let running = t.rx.is_some();
+    let running = t.feed.is_some();
     ui.horizontal(|ui| {
         ui.heading(format!("Runner — {}", coll.info.name));
         if let Some(f) = &t.folder {
@@ -748,11 +823,12 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
                         t.cancel.cancel();
                     }
                     ui.spinner();
-                    ui.label(format!("Iteration {} · {} requests", t.iter + 1, t.results.len()));
+                    ui.label(format!("Iteration {} · {} requests", t.iter + 1, t.results.requests));
                 } else if ui.add(egui::Button::new(RichText::new(format!("▶ Run {}", coll.info.name)).strong().color(Color32::WHITE)).fill(Color32::from_rgb(0xff, 0x6c, 0x37))).clicked() {
                     let ids: Vec<String> = t.selection.iter().filter(|s| s.3).map(|s| s.0.clone()).collect();
-                    let opts = RunOptions { iterations: t.iterations, delay_ms: t.delay, data: t.data.clone(), bail: t.bail, selected: Some(ids), folder: None };
-                    let (tx, rx) = std::sync::mpsc::channel();
+                    let opts = RunOptions { iterations: t.iterations, delay_ms: t.delay, data: t.data.clone(), bail: t.bail, selected: Some(ids), folder: None, keep: crate::runner::Keep::None };
+                    let feed = Arc::new(Mutex::new(Feed::default()));
+                    t.feed = Some(feed.clone());
                     t.cancel = Arc::new(crate::http::Cancel::default());
                     let cancel = t.cancel.clone();
                     let ctx = ui.ctx().clone();
@@ -762,17 +838,15 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
                     let j2 = jar.clone();
                     std::thread::spawn(move || {
                         crate::runner::run_collection(&c2, v, &opts, &s2, Some(j2), cancel, |ev| {
-                            let m = match ev {
-                                RunEvent::IterationStart(i) => RunMsg::Iter(i),
-                                RunEvent::Item(r, c) => RunMsg::Item(Box::new(r), c),
-                                RunEvent::Done(s, v) => RunMsg::Done(Box::new(s), Box::new(v)),
-                            };
-                            let _ = tx.send(m);
-                            ctx.request_repaint();
+                            // the window looks for news every 100 ms while a run is active
+                            let done = matches!(ev, RunEvent::Done(..));
+                            feed.lock().unwrap_or_else(|e| e.into_inner()).add(ev);
+                            if done {
+                                ctx.request_repaint();
+                            }
                         });
                     });
-                    t.rx = Some(rx);
-                    t.results.clear();
+                    t.results = Results::default();
                     t.summary = None;
                     t.iter = 0;
                     t.started = Some(std::time::Instant::now());
@@ -817,31 +891,28 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
     egui::CentralPanel::default().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Results").strong());
-            let passed: usize = t.results.iter().map(|r| r.tests.iter().filter(|x| x.passed && !x.skipped).count()).sum();
-            let failed: usize = t.results.iter().map(|r| r.tests.iter().filter(|x| !x.passed && !x.skipped).count()).sum();
+            let Results { passed, failed, .. } = t.results;
             for (v, l) in [(0u8, format!("All ({})", passed + failed)), (1, format!("Passed ({passed})")), (2, format!("Failed ({failed})"))] {
                 if ui.selectable_label(t.filter == v, l).clicked() {
                     t.filter = v;
                 }
             }
-            if !t.results.is_empty() && ui.small_button("Export…").clicked() {
-                let j = serde_json::json!({ "collection": coll.info.name, "summary": t.summary, "results": t.results });
+            if !t.results.list.is_empty() && ui.small_button("Export…").clicked() {
+                let j = serde_json::json!({ "collection": coll.info.name, "summary": t.summary, "results": t.results.list });
                 actions.push(Action::Dialog(super::dialogs::Dialog::export(format!("{}.postman_test_run.json", crate::storage::safe_name(&coll.info.name)), serde_json::to_string_pretty(&j).unwrap_or_default())));
             }
         });
         if let Some(s) = &t.summary {
             ui.label(RichText::new(format!("{} iterations · {} requests · {} passed · {} failed · {:.1}s · avg {:.0} ms{}", s.iterations, s.requests, s.tests_passed, s.tests_failed, s.total_time_ms / 1000.0, s.avg_response_ms, if s.stopped { " · stopped" } else { "" })).small());
         }
+        if t.results.list.len() < t.results.requests {
+            ui.label(RichText::new(format!("{} of {} requests are listed, to limit the memory. The numbers include all of them.", t.results.list.len(), t.results.requests)).small().weak());
+        }
         ui.separator();
-        egui::ScrollArea::vertical().id_salt("runres").auto_shrink([false, false]).stick_to_bottom(running).show(ui, |ui| {
-            let mut last_iter = usize::MAX;
-            for r in &t.results {
-                let failed = r.tests.iter().any(|x| !x.passed && !x.skipped) || r.error.is_some();
-                if (t.filter == 1 && failed) || (t.filter == 2 && !failed) {
-                    continue;
-                }
-                if r.iteration != last_iter {
-                    last_iter = r.iteration;
+        let filter = t.filter;
+        t.results.show(ui, filter, running, |ui, r, new_iteration| {
+            {
+                if new_iteration {
                     ui.label(RichText::new(format!("Iteration {}", r.iteration + 1)).strong().weak());
                 }
                 ui.horizontal(|ui| {
@@ -884,4 +955,35 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
         });
     });
     let _ = Scope::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script::TestResult;
+    fn result(i: usize, failed: bool) -> RunEvent {
+        let t = TestResult { name: "t".into(), passed: !failed, error: failed.then(|| "x".repeat(50_000)), ..Default::default() };
+        RunEvent::Item(ItemResult { iteration: i, name: format!("r{i}"), tests: vec![t], ..Default::default() }, vec![ConsoleEntry::new("log", "y".repeat(1000))])
+    }
+
+    /// A long run while no frame is drawn: the memory is limited, the numbers are complete.
+    #[test]
+    fn results_of_a_long_run_are_bounded() {
+        let mut feed = Feed::default();
+        for i in 0..30_000 {
+            feed.add(result(i, i % 10_000 == 9_999));
+        }
+        assert!(feed.console.len() <= super::super::CONSOLE_ENTRIES);
+        let mut all = Results::default();
+        all.merge(feed.results);
+        let mut feed = Feed::default();
+        for i in 0..100 {
+            feed.add(result(i, false));
+        }
+        all.merge(feed.results);
+        assert_eq!((all.requests, all.passed, all.failed), (30_100, 30_097, 3));
+        // the failures come after the limit for the others
+        assert_eq!((all.list.len(), all.list.iter().filter(|r| r.is_failed()).count()), (RUN_RESULTS + 3, 3));
+        assert!(all.list.iter().all(|r| r.tests[0].error.as_ref().is_none_or(|e| e.len() < 2 * RUN_ERROR)));
+    }
 }
