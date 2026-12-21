@@ -121,10 +121,11 @@ pub fn generate(lang: &str, i: &CodeInput) -> String {
                 o.push_str(&format!(" \\\n--header {}", sh(&format!("{k}: {v}"))));
             }
             match &i.body {
-                CodeBody::Raw(s) => o.push_str(&format!(" \\\n--data {}", sh(s))),
+                // --data would read a file if the body starts with @
+                CodeBody::Raw(s) => o.push_str(&format!(" \\\n--data{} {}", if s.starts_with('@') { "-raw" } else { "" }, sh(s))),
                 CodeBody::UrlEncoded(f) => {
                     for (k, v) in f {
-                        o.push_str(&format!(" \\\n--data-urlencode {}", sh(&format!("{k}={v}"))));
+                        o.push_str(&format!(" \\\n--data-urlencode {}", sh(&format!("{}={v}", crate::auth::pct(k)))));
                     }
                 }
                 CodeBody::Multipart(f) => {
@@ -164,7 +165,8 @@ pub fn generate(lang: &str, i: &CodeInput) -> String {
             }
             match &i.body {
                 CodeBody::Raw(_) | CodeBody::UrlEncoded(_) => {
-                    o.push_str(&format!("\n$body = @\"\n{}\n\"@\n", raw_body_string(&i.body)));
+                    // single quoted here-string: $ and ` in the body are not special
+                    o.push_str(&format!("\n$body = @'\n{}\n'@\n", raw_body_string(&i.body)));
                     o.push_str(&format!("\n$response = Invoke-RestMethod {} -Method {} -Headers $headers -Body $body\n", ps(url), m));
                 }
                 CodeBody::Multipart(f) => {
@@ -186,7 +188,7 @@ pub fn generate(lang: &str, i: &CodeInput) -> String {
         }
         "HTTPie" => {
             match &i.body {
-                CodeBody::Raw(s) => o.push_str(&format!("printf {} | ", sh(s))),
+                CodeBody::Raw(s) => o.push_str(&format!("printf '%s' {} | ", sh(s))),
                 CodeBody::File(p) => o.push_str(&format!("cat {} | ", sh(p))),
                 _ => {}
             }
@@ -368,7 +370,7 @@ pub fn generate(lang: &str, i: &CodeInput) -> String {
                         let v: serde_json::Value = serde_json::from_str(s).unwrap();
                         o.push_str(&format!("payload = json.dumps({})\n", py_literal(&v, 0)));
                     } else {
-                        o.push_str(&format!("payload = {}\n", dq(s)));
+                        o.push_str(&format!("payload = {}\n", py_text(s)));
                     }
                 }
                 CodeBody::UrlEncoded(_) => o.push_str(&format!("payload = {}\n", dq(&raw_body_string(&i.body)))),
@@ -400,7 +402,7 @@ pub fn generate(lang: &str, i: &CodeInput) -> String {
             let (host, target, https, port) = u.map(|u| (u.host.clone(), u.target.clone(), u.scheme == "https", if u.port_explicit { Some(u.port) } else { None })).unwrap_or_default();
             o.push_str("import http.client\n\n");
             o.push_str(&format!("conn = http.client.{}({}{})\n", if https { "HTTPSConnection" } else { "HTTPConnection" }, dq(&host), port.map(|p| format!(", {p}")).unwrap_or_default()));
-            o.push_str(&format!("payload = {}\n", dq(&raw_body_string(&i.body))));
+            o.push_str(&format!("payload = {}\n", py_text(&raw_body_string(&i.body))));
             o.push_str("headers = {\n");
             for (k, v) in &i.headers {
                 o.push_str(&format!("  {}: {},\n", dq(k), dq(v)));
@@ -468,7 +470,7 @@ pub fn generate(lang: &str, i: &CodeInput) -> String {
             }
         }
         "C# - HttpClient" => {
-            o.push_str(&format!("var client = new HttpClient();\nvar request = new HttpRequestMessage(HttpMethod.{}, {});\n", cap(m), dq(url)));
+            o.push_str(&format!("var client = new HttpClient();\nvar request = new HttpRequestMessage({}, {});\n", if STANDARD_METHODS.contains(&m.as_str()) { format!("HttpMethod.{}", cap(m)) } else { format!("new HttpMethod({})", dq(m)) }, dq(url)));
             let ct = i.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
             for (k, v) in &i.headers {
                 if k.eq_ignore_ascii_case("content-type") {
@@ -477,11 +479,11 @@ pub fn generate(lang: &str, i: &CodeInput) -> String {
                 o.push_str(&format!("request.Headers.Add({}, {});\n", dq(k), dq(v)));
             }
             match &i.body {
-                CodeBody::Raw(s) => o.push_str(&format!("var content = new StringContent({}, null, {});\nrequest.Content = content;\n", dq(s), dq(ct.as_deref().unwrap_or("text/plain")))),
+                CodeBody::Raw(s) => o.push_str(&format!("var content = new StringContent({}, null, {});\nrequest.Content = content;\n", dq(s), dq(ct.as_deref().and_then(|c| c.split(';').next()).unwrap_or("text/plain").trim()))),
                 CodeBody::UrlEncoded(f) => {
                     o.push_str("var collection = new List<KeyValuePair<string, string>>();\n");
                     for (k, v) in f {
-                        o.push_str(&format!("collection.Add(new(\"{}\", {}));\n", k.replace('"', "\\\""), dq(v)));
+                        o.push_str(&format!("collection.Add(new({}, {}));\n", dq(k), dq(v)));
                     }
                     o.push_str("var content = new FormUrlEncodedContent(collection);\nrequest.Content = content;\n");
                 }
@@ -522,7 +524,7 @@ pub fn generate(lang: &str, i: &CodeInput) -> String {
             o.push_str("));\n\n$response = curl_exec($curl);\n\ncurl_close($curl);\necho $response;\n");
         }
         "Ruby - Net::HTTP" => {
-            let rb = |s: &str| dq(s).replace("#{", "\\#{");
+            let rb = |s: &str| dq(s).replace('#', "\\#");
             o.push_str("require \"uri\"\nrequire \"net/http\"\n\n");
             o.push_str(&format!("url = URI({})\n\n", rb(url)));
             o.push_str(&format!("http = Net::HTTP.new(url.host, url.port);\n{}", if url.starts_with("https") { "http.use_ssl = true\n" } else { "" }));
@@ -619,8 +621,16 @@ fn cap(m: &str) -> String {
     }
 }
 
+const STANDARD_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"];
+
+/// Python sends str bodies as latin-1 and fails on other characters
+fn py_text(s: &str) -> String {
+    if s.is_ascii() { dq(s) } else { format!("{}.encode(\"utf-8\")", dq(s)) }
+}
+
 fn go_str(s: &str) -> String {
-    if !s.contains('`') {
+    // a raw string cannot contain ` and drops \r
+    if !s.contains(['`', '\r']) {
         format!("`{s}`")
     } else {
         dq(s)
@@ -686,5 +696,28 @@ mod tests {
             let b = reimport("cURL (Windows cmd)", CodeBody::Raw(s.into()));
             assert_eq!(b.raw.as_deref(), Some(s));
         }
+    }
+
+    #[test]
+    fn curl_body_and_keys_are_literal() {
+        assert!(generate("cURL", &input(CodeBody::Raw("@file".into()))).contains("--data-raw '@file'"));
+        assert!(generate("cURL", &input(CodeBody::UrlEncoded(vec![("a&b".into(), "c d".into())]))).contains("'a%26b=c d'"));
+    }
+    #[test]
+    fn shell_and_powershell_bodies_are_literal() {
+        let b = || input(CodeBody::Raw("{\"$ref\":\"100%\\n\"}".into()));
+        assert!(generate("HTTPie", &b()).starts_with("printf '%s' '{"));
+        assert!(generate("PowerShell - Invoke-RestMethod", &b()).contains("$body = @'\n{\"$ref\""));
+    }
+    #[test]
+    fn literals_of_other_languages() {
+        let mut i = input(CodeBody::Raw("ő".into()));
+        i.method = "PURGE".into();
+        i.headers = vec![("Content-Type".into(), "application/json; charset=utf-8".into())];
+        let cs = generate("C# - HttpClient", &i);
+        assert!(cs.contains("new HttpMethod(\"PURGE\")") && cs.contains("null, \"application/json\")"), "{cs}");
+        assert!(generate("Python - Requests", &i).contains("payload = \"ő\".encode(\"utf-8\")"));
+        assert!(generate("Ruby - Net::HTTP", &input(CodeBody::Raw("#$x".into()))).contains("\\#$x"));
+        assert!(generate("Go - Native", &input(CodeBody::Raw("a\r\nb".into()))).contains("\"a\\r\\nb\""));
     }
 }
