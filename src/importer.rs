@@ -317,7 +317,8 @@ pub fn parse_curl(cmd: &str) -> Result<Request, String> {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                     if let Some(q) = v.get("query").and_then(|q| q.as_str()) {
                         if v.as_object().map(|o| o.keys().all(|k| k == "query" || k == "variables" || k == "operationName")).unwrap_or(false) {
-                            b = Body { mode: "graphql".into(), graphql: Some(GraphQl { query: q.into(), variables: v.get("variables").map(|x| serde_json::to_string_pretty(x).unwrap_or_default()).unwrap_or_default() }), ..Default::default() };
+                            let extra = v.get("operationName").map(|o| ("operationName".to_string(), o.clone())).into_iter().collect();
+                            b = Body { mode: "graphql".into(), graphql: Some(GraphQl { query: q.into(), variables: v.get("variables").map(|x| serde_json::to_string_pretty(x).unwrap_or_default()).unwrap_or_default(), extra }), ..Default::default() };
                         }
                     }
                 }

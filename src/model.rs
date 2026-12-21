@@ -491,6 +491,9 @@ pub struct GraphQl {
     pub query: String,
     #[serde(default, deserialize_with = "lenient_string")]
     pub variables: String,
+    /// operationName, and fields we do not know
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Body {
@@ -1065,5 +1068,12 @@ mod tests {
         assert!(parse_collection("\u{feff}{\"info\":{\"name\":\"c\"},\"item\":[]}").is_ok());
         assert!(Environment::parse("\u{feff}{\"name\":\"e\",\"values\":[]}").is_ok());
         assert!(crate::importer::import_text("\u{feff}{\"info\":{\"name\":\"c\"},\"item\":[]}").is_ok());
+    }
+
+    #[test]
+    fn graphql_keeps_unknown_fields() {
+        let src = r#"{"mode":"graphql","graphql":{"query":"q","variables":"","operationName":"Op"}}"#;
+        let b: Body = serde_json::from_str(src).unwrap();
+        assert_eq!(serde_json::to_value(&b).unwrap(), serde_json::from_str::<Value>(src).unwrap());
     }
 }

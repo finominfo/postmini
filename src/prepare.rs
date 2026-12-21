@@ -221,7 +221,11 @@ pub fn prepare(r: &Request, auth_def: Option<&Auth>, vars: &VarContext, behavior
                         let q = vars.resolve(&g.query);
                         let vs = vars.resolve(&g.variables);
                         let variables: Value = if vs.trim().is_empty() { Value::Object(Map::new()) } else { serde_json::from_str(&vs).map_err(|e| format!("GraphQL variables are not valid JSON: {e}"))? };
-                        body = serde_json::json!({ "query": q, "variables": variables }).to_string().into_bytes();
+                        let mut o = serde_json::json!({ "query": q, "variables": variables });
+                        if let Some(n) = g.extra.get("operationName").and_then(|n| n.as_str()) {
+                            o["operationName"] = Value::String(vars.resolve(n));
+                        }
+                        body = o.to_string().into_bytes();
                         if !has(&headers, "content-type") {
                             headers.push(("Content-Type".into(), "application/json".into()));
                         }
