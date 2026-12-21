@@ -83,8 +83,9 @@ pub fn system_proxy() -> Option<ProxyCfg> {
     if let Some(p) = env_proxy(|k| std::env::var(k).ok().or_else(|| std::env::var(k.to_lowercase()).ok())) {
         return Some(p);
     }
+    // the cache belongs to the process: the test of `cached` needs it for itself
     #[cfg(windows)]
-    {
+    if !cfg!(test) {
         if let Some(p) = cached(windows_proxy) {
             return Some(p);
         }

@@ -76,7 +76,7 @@ visible lines are laid out; JSON pretty-printing is streamed, without building a
 
 **Collection Runner**: choose and order requests, iterations, delay, data file (CSV/JSON), `setNextRequest` flow control, stop on first failure, persist variables, live results, filtering, export
 
-**CLI (newman-compatible)**: `postmini-cli run collection.json -e env.json -g globals.json -n 3 -d data.csv --folder X --env-var k=v --global-var k=v --delay-request 100 --timeout-request 5000 -k --bail --reporter-json-export out.json --reporter-junit-export junit.xml --export-environment env-out.json --export-globals … --export-collection … --ssl-client-cert … --ssl-client-key … --ssl-extra-ca-certs … --proxy …` (exit code 1 on failure)
+**CLI (newman-compatible)**: `postmini-cli run collection.json -e env.json -g globals.json -n 3 -d data.csv --folder X --env-var k=v --global-var k=v --delay-request 100 --timeout-request 5000 -k --bail --reporter-json-export out.json --reporter-junit-export junit.xml --export-environment env-out.json --export-globals … --export-collection … --ssl-client-cert … --ssl-client-key … --ssl-extra-ca-certs … --working-dir … --insecure-file-read --proxy …` (exit code 1 on failure)
 
 **Other**
 - Import: Postman collection v1 / v2.0 / v2.1, environment, globals, OpenAPI 3 / Swagger 2 (JSON and YAML; folders by tag, example bodies from schemas, auth, example responses), cURL, from file, from text, from URL, drag & drop
@@ -104,6 +104,14 @@ visible lines are laid out; JSON pretty-printing is streamed, without building a
 
 `%APPDATA%\postmini` (collections: `collections\<id>.postman_collection.json`, environments, globals, history, cookies, settings).
 Portable mode: create a `postmini-data` folder next to `postmini.exe` — data is then saved there. Another location: the `POSTMINI_HOME` environment variable.
+
+Only one window can use a data directory at a time: two would overwrite each other's changes.
+
+**Secrets.** On Windows, cookies, history, open tabs, variables of type `secret` and the proxy address are encrypted with your Windows account (DPAPI), so a copy or a backup of the folder is useless for others. This can be switched off in Settings → Data, and it is not used in portable mode, because such data moves between computers. On other systems the files are readable only for you. Collections stay plain Postman files: use `secret` variables instead of entering tokens directly in an Authorization tab.
+
+## Access to local files
+
+A collection from somebody else could try to send your files to its server. Requests and scripts (`pm.sendRequest`) can therefore send only files below the working directory (Settings) and files you have selected or allowed; the app asks before it reads another one. In `postmini-cli` the working directory is the current directory or `--working-dir`; `--insecure-file-read` allows every file.
 
 ## Building
 

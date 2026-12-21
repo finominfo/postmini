@@ -157,6 +157,26 @@ mod tests {
         .clear();
     }
 
+    /// The list follows new rows to its end, also with wrong estimates.
+    #[test]
+    fn the_end_stays_visible_when_rows_are_higher_than_estimated() {
+        let ctx = egui::Context::default();
+        let mut heights: Vec<f32> = vec![];
+        let mut last = 0;
+        for f in 0..70 {
+            if f < 50 {
+                heights.extend([15.0; 20]);
+            }
+            frame(&ctx, vec![], |ui| {
+                virtual_rows(ui, ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true), &mut heights, |ui, i| {
+                    ui.add_space(20.0 + (i % 3) as f32 * 10.0);
+                    last = i;
+                });
+            });
+        }
+        assert_eq!(last, 999);
+    }
+
     #[test]
     fn log_is_bounded_and_keeps_numbers() {
         let mut l = Log::new(3, 100);

@@ -590,7 +590,7 @@ impl Results {
         }
     }
     /// `add` also gets whether an iteration starts with this row
-    fn show(&mut self, ui: &mut Ui, filter: u8, running: bool, mut add: impl FnMut(&mut Ui, &ItemResult, bool)) {
+    fn show(&mut self, ui: &mut Ui, filter: u8, mut add: impl FnMut(&mut Ui, &ItemResult, bool)) {
         let width = ui.available_width();
         if (width - self.width).abs() > 0.5 || filter != self.shown_filter {
             (self.width, self.shown_filter, self.searched) = (width, filter, 0);
@@ -606,7 +606,7 @@ impl Results {
         }
         self.searched = self.list.len();
         let (list, shown) = (&self.list, &self.shown);
-        let area = egui::ScrollArea::vertical().id_salt("runres").auto_shrink([false, false]).stick_to_bottom(running);
+        let area = egui::ScrollArea::vertical().id_salt("runres").auto_shrink([false, false]).stick_to_bottom(true);
         super::list::virtual_rows(ui, area, &mut self.heights, |ui, k| {
             let r = &list[shown[k] as usize];
             add(ui, r, k == 0 || list[shown[k - 1] as usize].iteration != r.iteration);
@@ -910,7 +910,7 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
         ui.separator();
         let filter = t.filter;
-        t.results.show(ui, filter, running, |ui, r, new_iteration| {
+        t.results.show(ui, filter, |ui, r, new_iteration| {
             {
                 if new_iteration {
                     ui.label(RichText::new(format!("Iteration {}", r.iteration + 1)).strong().weak());
