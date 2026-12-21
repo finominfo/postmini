@@ -60,6 +60,18 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Read and parse a file. When it exists but cannot be parsed, a copy is kept next to it, because
+/// the next save replaces the file with the defaults used instead.
+fn read_or_keep<T>(path: &Path, parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let data = std::fs::read(path).ok()?;
+    let r = std::str::from_utf8(&data).ok().and_then(parse);
+    if r.is_none() && !data.is_empty() {
+        let copy = format!("{}.damaged-{}", path.display(), chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        let _ = std::fs::write(copy, &data);
+    }
+    r
+}
+
 pub fn safe_name(s: &str) -> String {
     let n: String = s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' || c == '.' { c } else { '_' }).collect();
     let n = n.trim().to_string();
@@ -154,9 +166,7 @@ impl Store {
     }
 
     pub fn load_globals(&self) -> Environment {
-        std::fs::read_to_string(self.dir.join("globals.json"))
-            .ok()
-            .and_then(|t| Environment::parse(&t).ok())
+        read_or_keep(&self.dir.join("globals.json"), |t| Environment::parse(t).ok())
             .map(|mut g| {
                 g.scope = "globals".into();
                 g
@@ -176,7 +186,7 @@ impl Store {
     }
 
     pub fn load<T: for<'de> Deserialize<'de> + Default>(&self, name: &str) -> T {
-        std::fs::read_to_string(self.dir.join(name)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        read_or_keep(&self.dir.join(name), |t| serde_json::from_str(t).ok()).unwrap_or_default()
     }
     pub fn save<T: Serialize>(&self, name: &str, v: &T) {
         if let Ok(s) = serde_json::to_string(v) {
@@ -184,7 +194,7 @@ impl Store {
         }
     }
     pub fn load_settings(&self) -> Settings {
-        std::fs::read_to_string(self.dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        self.load("settings.json")
     }
     pub fn save_settings(&self, s: &Settings) {
         if let Ok(t) = serde_json::to_string_pretty(s) {
@@ -192,10 +202,12 @@ impl Store {
         }
     }
     pub fn jar(&self) -> CookieJar {
-        crate::http::load_jar(&self.dir.join("cookies.json"))
+        read_or_keep(&self.dir.join("cookies.json"), crate::http::jar_from_json).unwrap_or_else(crate::http::new_jar)
     }
     pub fn save_jar(&self, jar: &CookieJar) {
-        crate::http::save_jar(jar, &self.dir.join("cookies.json"));
+        if let Some(s) = crate::http::jar_to_json(jar) {
+            let _ = write_atomic(&self.dir.join("cookies.json"), &s);
+        }
     }
 }
 
@@ -222,5 +234,22 @@ mod tests {
             s.delete_environment(&e.id);
         }
         assert!(s.load_environments().is_empty());
+    }
+
+    /// Unreadable files used to be replaced by defaults on the next save, which lost their content.
+    #[test]
+    fn damaged_files_are_kept_aside() {
+        let s = temp_store();
+        for f in ["globals.json", "settings.json", "cookies.json", "history.json"] {
+            std::fs::write(s.dir.join(f), "{ damaged").unwrap();
+        }
+        s.save_globals(&s.load_globals());
+        s.save_settings(&s.load_settings());
+        s.save_jar(&s.jar());
+        s.save("history.json", &s.load::<Vec<HistoryEntry>>("history.json"));
+        for f in ["globals.json", "settings.json", "cookies.json", "history.json"] {
+            let kept = std::fs::read_dir(&s.dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(f) && std::fs::read_to_string(e.path()).unwrap() == "{ damaged");
+            assert!(kept, "{f}");
+        }
     }
 }

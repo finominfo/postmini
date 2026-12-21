@@ -1327,19 +1327,15 @@ pub fn new_jar() -> CookieJar {
     Arc::new(Mutex::new(cookie_store::CookieStore::default()))
 }
 
-pub fn load_jar(path: &std::path::Path) -> CookieJar {
-    let store = std::fs::File::open(path)
-        .ok()
-        .and_then(|f| cookie_store::serde::json::load_all(io::BufReader::new(f)).ok())
-        .unwrap_or_default();
-    Arc::new(Mutex::new(store))
+pub fn jar_from_json(s: &str) -> Option<CookieJar> {
+    cookie_store::serde::json::load_all(s.as_bytes()).ok().map(|store| Arc::new(Mutex::new(store)))
 }
 
-pub fn save_jar(jar: &CookieJar, path: &std::path::Path) {
-    if let Ok(mut f) = std::fs::File::create(path) {
-        let store = jar.lock().unwrap();
-        let _ = cookie_store::serde::json::save_incl_expired_and_nonpersistent(&store, &mut f);
-    }
+pub fn jar_to_json(jar: &CookieJar) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let store = jar.lock().unwrap();
+    cookie_store::serde::json::save_incl_expired_and_nonpersistent(&store, &mut out).ok()?;
+    Some(out)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
