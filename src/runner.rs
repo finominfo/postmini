@@ -121,7 +121,7 @@ pub fn cookies_for(jar: &Option<CookieJar>, url: &str) -> Value {
     let Some(jar) = jar else { return json!([]) };
     let Ok(u) = url::Url::parse(url) else { return json!([]) };
     let store = jar.lock().unwrap();
-    Value::Array(store.matches(&u).iter().map(|c| json!({"name": c.name(), "value": c.value(), "domain": u.host_str(), "path": c.path().unwrap_or("/")})).collect())
+    Value::Array(store.matches(&u).iter().map(|c| json!({"name": c.name(), "value": c.value(), "domain": u.host_str(), "path": &*c.path})).collect())
 }
 
 pub struct IterInfo {

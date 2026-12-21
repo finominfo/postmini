@@ -1329,7 +1329,8 @@ pub fn list_cookies(jar: &CookieJar) -> Vec<CookieInfo> {
                 cookie_store::CookieDomain::HostOnly(d) | cookie_store::CookieDomain::Suffix(d) => d.clone(),
                 _ => c.domain().unwrap_or("").to_string(),
             },
-            path: c.path().unwrap_or("/").to_string(),
+            // not c.path(): that is the attribute as sent by the server, which is often missing
+            path: c.path.to_string(),
             expires: match &c.expires {
                 cookie_store::CookieExpiration::AtUtc(t) => t.to_string(),
                 cookie_store::CookieExpiration::SessionEnd => "Session".into(),
@@ -1364,7 +1365,7 @@ pub fn clear_cookies(jar: &CookieJar, domain: Option<&str>) {
                 .map(|c| (match &c.domain {
                     cookie_store::CookieDomain::HostOnly(h) | cookie_store::CookieDomain::Suffix(h) => h.clone(),
                     _ => d.to_string(),
-                }, c.path().unwrap_or("/").to_string(), c.name().to_string()))
+                }, c.path.to_string(), c.name().to_string()))
                 .collect();
             for (d, p, n) in list {
                 store.remove(&d, &p, &n);
@@ -1620,5 +1621,21 @@ mod tests {
         assert_eq!(r.text(), "0");
         let r = execute(&HttpRequest { method: "GET / HTTP/1.1\r\nX-Evil: 1\r\nX-B:".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &opts);
         assert!(r.is_err() || r.unwrap().text() == "0");
+    }
+
+    #[test]
+    fn cookies_without_path_attribute_can_be_removed() {
+        let jar = new_jar();
+        let set = |jar: &CookieJar| {
+            jar.lock().unwrap().parse("a=1", &url::Url::parse("http://example.com/foo/bar").unwrap()).unwrap();
+        };
+        set(&jar);
+        let c = list_cookies(&jar).remove(0);
+        assert_eq!(c.path, "/foo");
+        remove_cookie(&jar, &c.domain, &c.path, &c.name);
+        assert!(list_cookies(&jar).is_empty());
+        set(&jar);
+        clear_cookies(&jar, Some("example.com"));
+        assert!(list_cookies(&jar).is_empty());
     }
 }

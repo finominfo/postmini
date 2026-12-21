@@ -142,7 +142,7 @@ fn native_jar(op: &str, args: &str, jar: &Option<CookieJar>) -> String {
             json!({ "result": v }).to_string()
         }
         "getAll" => {
-            let all: Vec<Value> = store.matches(&u).iter().map(|c| json!({"name": c.name(), "value": c.value(), "path": c.path().unwrap_or("/"), "domain": u.host_str(), "httpOnly": c.http_only().unwrap_or(false), "secure": c.secure().unwrap_or(false)})).collect();
+            let all: Vec<Value> = store.matches(&u).iter().map(|c| json!({"name": c.name(), "value": c.value(), "path": &*c.path, "domain": u.host_str(), "httpOnly": c.http_only().unwrap_or(false), "secure": c.secure().unwrap_or(false)})).collect();
             json!({ "result": all }).to_string()
         }
         "set" => {
@@ -178,7 +178,7 @@ fn native_jar(op: &str, args: &str, jar: &Option<CookieJar>) -> String {
                         cookie_store::CookieDomain::HostOnly(h) | cookie_store::CookieDomain::Suffix(h) => h.clone(),
                         _ => host.clone(),
                     };
-                    (d, c.path().unwrap_or("/").to_string(), c.name().to_string())
+                    (d, c.path.to_string(), c.name().to_string())
                 })
                 .collect();
             for (d, p, n) in victims {
@@ -505,5 +505,13 @@ mod tests {
             let r = run_script(code, &mut VarContext::default());
             assert!(!r.errors.is_empty(), "{code}");
         }
+    }
+
+    #[test]
+    fn jar_unset_removes_cookies_without_path_attribute() {
+        let jar = crate::http::new_jar();
+        jar.lock().unwrap().parse("a=1", &url::Url::parse("http://example.com/foo/bar").unwrap()).unwrap();
+        native_jar("unset", r#"{"url":"http://example.com/foo/x","name":"a"}"#, &Some(jar.clone()));
+        assert!(crate::http::list_cookies(&jar).is_empty());
     }
 }
