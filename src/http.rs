@@ -456,8 +456,36 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+/// `*` stands for any characters, as in the Windows proxy exceptions (192.168.*, *contoso*)
+fn wildcard_match(pattern: &str, s: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = s.strip_prefix(first) else { return false };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else { return rest.is_empty() };
+    for p in parts {
+        match rest.find(p) {
+            Some(i) => rest = &rest[i + p.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
 fn bypass_proxy(cfg: &ProxyCfg, host: &str, port: u16) -> bool {
-    cfg.bypass.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).any(|p| p == "*" || host_matches(p, host, port) || (p.starts_with('.') && host.ends_with(p)))
+    cfg.bypass.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).any(|p| {
+        if p == "<local>" {
+            return !host.contains(['.', ':']);
+        }
+        if p == host || host_matches(&p, host, port) || (p.starts_with('.') && host.ends_with(&p)) {
+            return true;
+        }
+        let (ph, pp) = match p.rsplit_once(':') {
+            Some((h, n)) => (h, n.parse::<u16>().ok()),
+            None => (p.as_str(), None),
+        };
+        p.contains('*') && (wildcard_match(&p, host) || (pp == Some(port) && wildcard_match(ph, host)))
+    })
 }
 
 /// Connection result with timing info
@@ -1665,5 +1693,24 @@ mod tests {
         let mut s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let e = socks5_connect(&mut s, &"a".repeat(300), 80, &None).unwrap_err();
         assert!(e.contains("255"));
+    }
+
+    fn bypasses(list: &str, host: &str) -> bool {
+        bypass_proxy(&ProxyCfg { url: "http://p:1".into(), bypass: list.into(), http: true, https: true }, host, 80)
+    }
+    #[test]
+    fn proxy_bypass_patterns() {
+        // Windows ProxyOverride
+        assert!(bypasses("192.168.*,10.*", "192.168.1.5"));
+        assert!(!bypasses("192.168.*", "192.169.1.5"));
+        assert!(bypasses("*contoso*", "www.contoso.com"));
+        assert!(bypasses("<local>", "intranet"));
+        assert!(!bypasses("<local>", "example.com"));
+        assert!(!bypasses("example.com", "api.example.com"));
+        assert!(bypasses("*.example.com", "api.example.com"));
+        assert!(bypasses(".example.com", "api.example.com"));
+        assert!(!bypasses("example.com", "badexample.com"));
+        assert!(bypasses("::1", "::1"));
+        assert!(bypasses("example.com:80", "example.com") && !bypasses("example.com:81", "example.com"));
     }
 }

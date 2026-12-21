@@ -72,13 +72,8 @@ impl Settings {
 /// System proxy from environment variables (HTTP_PROXY / HTTPS_PROXY / NO_PROXY),
 /// and on Windows from the Internet Settings registry key.
 pub fn system_proxy() -> Option<ProxyCfg> {
-    let get = |k: &str| std::env::var(k).ok().or_else(|| std::env::var(k.to_lowercase()).ok()).filter(|s| !s.is_empty());
-    let https = get("HTTPS_PROXY");
-    let http = get("HTTP_PROXY");
-    let all = get("ALL_PROXY");
-    let no = get("NO_PROXY").unwrap_or_default();
-    if let Some(u) = https.clone().or(http.clone()).or(all) {
-        return Some(ProxyCfg { url: u, bypass: no, http: http.is_some() || https.is_none(), https: https.is_some() || http.is_some() });
+    if let Some(p) = env_proxy(|k| std::env::var(k).ok().or_else(|| std::env::var(k.to_lowercase()).ok())) {
+        return Some(p);
     }
     #[cfg(windows)]
     {
@@ -87,6 +82,23 @@ pub fn system_proxy() -> Option<ProxyCfg> {
         }
     }
     None
+}
+
+fn env_proxy(var: impl Fn(&str) -> Option<String>) -> Option<ProxyCfg> {
+    let get = |k: &str| var(k).filter(|s| !s.is_empty());
+    let https = get("HTTPS_PROXY");
+    let http = get("HTTP_PROXY");
+    // a domain in NO_PROXY covers its subdomains too
+    let no: Vec<String> = get("NO_PROXY")
+        .unwrap_or_default()
+        .split(',')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| if p.contains('*') { p.to_string() } else if p.starts_with('.') { format!("*{p}") } else { format!("{p},*.{p}") })
+        .collect();
+    let http_too = http.is_some() || https.is_none();
+    let url = https.or(http).or_else(|| get("ALL_PROXY"))?;
+    Some(ProxyCfg { url, bypass: no.join(","), http: http_too, https: true })
 }
 
 /// Stale-while-revalidate cache for the OS proxy lookup. On Windows the lookup starts `reg.exe`,
@@ -136,7 +148,12 @@ fn windows_proxy() -> Option<ProxyCfg> {
         .creation_flags(0x08000000)
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    parse_internet_settings(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Output of `reg query` for the Internet Settings key
+#[cfg(any(windows, test))]
+fn parse_internet_settings(text: &str) -> Option<ProxyCfg> {
     let mut enabled = false;
     let mut server = String::new();
     let mut bypass = String::new();
@@ -146,7 +163,7 @@ fn windows_proxy() -> Option<ProxyCfg> {
             match parts[0] {
                 "ProxyEnable" => enabled = parts[2] == "0x1",
                 "ProxyServer" => server = parts[2..].join(" "),
-                "ProxyOverride" => bypass = parts[2..].join(" ").replace(';', ",").replace("<local>", "localhost,127.0.0.1"),
+                "ProxyOverride" => bypass = parts[2..].join(" ").replace(';', ","),
                 _ => {}
             }
         }
@@ -154,13 +171,24 @@ fn windows_proxy() -> Option<ProxyCfg> {
     if !enabled || server.is_empty() {
         return None;
     }
-    // "http=host:port;https=host:port" or "host:port"
-    let url = if server.contains('=') {
-        server.split(';').find(|s| s.starts_with("https=")).or_else(|| server.split(';').find(|s| s.starts_with("http="))).map(|s| s.split_once('=').unwrap().1.to_string()).unwrap_or_default()
+    // like Windows itself, never send loopback addresses to the proxy unless told so
+    if !bypass.contains("<-loopback>") {
+        bypass = [bypass.as_str(), "localhost,127.*,::1"].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(",");
+    }
+    // "http=host:port;https=host:port;socks=host:port" or "host:port"; a scheme that is not listed goes direct
+    let (url, http, https) = if server.contains('=') {
+        let find = |k: &str| server.split(';').find_map(|s| s.trim().strip_prefix(k)).map(|s| s.to_string());
+        match (find("http="), find("https="), find("socks=")) {
+            (h, Some(s), _) => (s, h.is_some(), true),
+            (Some(h), None, _) => (h, true, false),
+            (None, None, Some(s)) => (format!("socks5://{s}"), true, true),
+            _ => return None,
+        }
     } else {
-        server
+        (server, true, true)
     };
-    Some(ProxyCfg { url: format!("http://{url}"), bypass, http: true, https: true })
+    let url = if url.contains("://") { url } else { format!("http://{url}") };
+    Some(ProxyCfg { url, bypass, http, https })
 }
 
 #[cfg(test)]
@@ -179,5 +207,36 @@ mod tests {
             assert_eq!(cached(load).map(|p| p.url).as_deref(), Some("http://proxy:8080"));
         }
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    fn env(vars: &'static [(&'static str, &'static str)]) -> Option<ProxyCfg> {
+        env_proxy(|k| vars.iter().find(|v| v.0 == k).map(|v| v.1.to_string()))
+    }
+    #[test]
+    fn proxy_environment_variables() {
+        let p = env(&[("ALL_PROXY", "socks5://p:1080"), ("NO_PROXY", "example.com, .corp,10.0.0.1")]).unwrap();
+        assert!(p.http && p.https);
+        // a domain in NO_PROXY covers its subdomains
+        assert_eq!(p.bypass, "example.com,*.example.com,*.corp,10.0.0.1,*.10.0.0.1");
+        let p = env(&[("HTTPS_PROXY", "http://p:1")]).unwrap();
+        assert!(!p.http && p.https);
+        assert!(env(&[]).is_none());
+    }
+    fn registry(server: &str, bypass: &str) -> Option<ProxyCfg> {
+        parse_internet_settings(&format!("\r\nHKEY_CURRENT_USER\\...\r\n    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    {server}\r\n    ProxyOverride    REG_SZ    {bypass}\r\n"))
+    }
+    #[test]
+    fn windows_internet_settings() {
+        let p = registry("proxy:8080", "192.168.*;<local>").unwrap();
+        assert_eq!((p.url.as_str(), p.http, p.https), ("http://proxy:8080", true, true));
+        assert_eq!(p.bypass, "192.168.*,<local>,localhost,127.*,::1");
+        assert!(!registry("p:1", "<-loopback>").unwrap().bypass.contains("localhost"));
+        assert_eq!(registry("http://proxy:8080", "").unwrap().url, "http://proxy:8080");
+        let p = registry("http=a:1;https=b:2", "").unwrap();
+        assert_eq!((p.url.as_str(), p.http, p.https), ("http://b:2", true, true));
+        let p = registry("http=a:1", "").unwrap();
+        assert_eq!((p.url.as_str(), p.http, p.https), ("http://a:1", true, false));
+        assert_eq!(registry("socks=s:1080", "").unwrap().url, "socks5://s:1080");
+        assert!(parse_internet_settings("ProxyEnable REG_DWORD 0x0\r\nProxyServer REG_SZ p:1").is_none());
     }
 }
