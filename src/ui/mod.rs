@@ -601,6 +601,32 @@ impl App {
         }
     }
 
+    /// Save the variable changes made by scripts.
+    pub fn store_variables(&mut self, before: &VarContext, after: &VarContext, env_id: Option<&str>, coll_id: Option<&str>) {
+        if after.environment.to_json() != before.environment.to_json() {
+            if let Some(e) = self.envs.iter_mut().find(|e| Some(e.id.as_str()) == env_id) {
+                let mut cur = Scope::from_env(e);
+                after.environment.merge_changes(&before.environment, &mut cur);
+                cur.write_env(e);
+                self.dirty_envs.insert(e.id.clone());
+            }
+        }
+        if after.globals.to_json() != before.globals.to_json() {
+            let mut cur = Scope::from_env(&self.globals);
+            after.globals.merge_changes(&before.globals, &mut cur);
+            cur.write_env(&mut self.globals);
+            self.dirty_globals = true;
+        }
+        if after.collection.to_json() != before.collection.to_json() {
+            if let Some(c) = self.collections.iter_mut().find(|c| Some(c.id()) == coll_id) {
+                let mut cur = Scope::from_vars(&c.variable);
+                after.collection.merge_changes(&before.collection, &mut cur);
+                cur.write_vars(&mut c.variable);
+                self.dirty_colls.insert(c.id().to_string());
+            }
+        }
+    }
+
     fn finish_send(&mut self, i: usize, res: SendResult) {
         for c in &res.exec.console {
             self.console.push(c.clone());
@@ -613,26 +639,7 @@ impl App {
         }
         // write variable changes back
         if self.settings.auto_persist_vars {
-            if res.vars_after.environment.to_json() != res.vars_before.environment.to_json() {
-                if let Some(id) = &res.env_id {
-                    if let Some(e) = self.envs.iter_mut().find(|e| &e.id == id) {
-                        res.vars_after.environment.write_env(e);
-                        self.dirty_envs.insert(id.clone());
-                    }
-                }
-            }
-            if res.vars_after.globals.to_json() != res.vars_before.globals.to_json() {
-                res.vars_after.globals.write_env(&mut self.globals);
-                self.dirty_globals = true;
-            }
-            if res.vars_after.collection.to_json() != res.vars_before.collection.to_json() {
-                if let Some(cid) = &res.coll_id {
-                    if let Some(c) = self.collections.iter_mut().find(|c| c.id() == cid) {
-                        res.vars_after.collection.write_vars(&mut c.variable);
-                        self.dirty_colls.insert(cid.clone());
-                    }
-                }
-            }
+            self.store_variables(&res.vars_before, &res.vars_after, res.env_id.as_deref(), res.coll_id.as_deref());
         }
         // history
         if let TabKind::Request(r) = &self.tabs[i].kind {
@@ -1710,5 +1717,33 @@ mod tests {
         let TabKind::Ws(w) = &app.tabs[1].kind else { panic!() };
         assert!(w.messages.len() > 1000 && w.messages.len() <= 2000, "{}", w.messages.len());
         assert!(w.messages.last().unwrap().text.contains("4999"));
+    }
+
+    fn result_of(app: &App, coll: &str, set: &[(&str, &str)]) -> SendResult {
+        let before = app.var_ctx(Some(coll));
+        let mut after = before.clone();
+        for (k, v) in set {
+            after.globals.set(k, serde_json::Value::String(v.to_string()));
+            after.environment.set(k, serde_json::Value::String(v.to_string()));
+            after.collection.set(k, serde_json::Value::String(v.to_string()));
+        }
+        SendResult { exec: Execution::default(), vars_before: before, vars_after: after, coll_id: Some(coll.into()), env_id: app.active_env.clone(), seq: 1 }
+    }
+    /// Two requests in flight at the same time must not undo each other's variables.
+    #[test]
+    fn concurrent_requests_keep_each_others_variables() {
+        let (mut app, _ctx) = test_app();
+        let cid = add_collection(&mut app, vec![]);
+        let e = Environment::new("e");
+        app.active_env = Some(e.id.clone());
+        app.envs.push(e);
+        let a = result_of(&app, &cid, &[("a", "1")]);
+        let b = result_of(&app, &cid, &[("b", "2")]);
+        app.finish_send(0, a);
+        app.finish_send(0, b);
+        let v = app.var_ctx(Some(&cid));
+        for s in [&v.globals, &v.environment, &v.collection] {
+            assert!(s.get("a").is_some() && s.get("b").is_some());
+        }
     }
 }

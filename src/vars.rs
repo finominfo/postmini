@@ -54,6 +54,18 @@ impl Scope {
             }
         }
     }
+    /// Apply to `cur` what changed between `before` and `self`, leaving everything else as it is now:
+    /// it may have been edited, or changed by another request, in the meantime.
+    pub fn merge_changes(&self, before: &Scope, cur: &mut Scope) {
+        for (k, _, _) in self.vars.iter().filter(|v| v.2) {
+            if let Some(v) = self.get(k).filter(|v| before.get(k) != Some(v)) {
+                cur.set(k, v.clone());
+            }
+        }
+        for (k, _, _) in before.vars.iter().filter(|v| v.2 && self.get(&v.0).is_none()) {
+            cur.vars.retain(|(key, _, en)| !*en || key != k);
+        }
+    }
     /// Write values back into an environment (preserving types/secret flags)
     pub fn write_env(&self, e: &mut Environment) {
         let mut out: Vec<EnvVar> = Vec::new();

@@ -633,24 +633,7 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
         };
         if persist {
             if let Some(b) = before {
-                if b.environment.to_json() != v.environment.to_json() {
-                    if let Some(id) = env_id {
-                        if let Some(e) = app.envs.iter_mut().find(|e| e.id == id) {
-                            v.environment.write_env(e);
-                            actions.push(Action::EnvChanged(id));
-                        }
-                    }
-                }
-                if b.globals.to_json() != v.globals.to_json() {
-                    v.globals.write_env(&mut app.globals);
-                    actions.push(Action::GlobalsChanged);
-                }
-                if b.collection.to_json() != v.collection.to_json() {
-                    if let Some(c) = app.collections.iter_mut().find(|c| c.id() == cid) {
-                        v.collection.write_vars(&mut c.variable);
-                        actions.push(Action::CollChanged(cid));
-                    }
-                }
+                app.store_variables(&b, &v, env_id.as_deref(), Some(&cid));
             }
         }
     }
