@@ -1643,3 +1643,37 @@ impl App {
     }
 
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// App on a temporary data directory, driven without a window.
+    fn test_app() -> (App, egui::Context) {
+        let dir = std::env::temp_dir().join(format!("postmini-test-{}", crate::model::new_id()));
+        let ctx = egui::Context::default();
+        (App::new(Store::new(dir), Settings::default(), &ctx), ctx)
+    }
+    fn frame(app: &mut App, ctx: &egui::Context, w: f32, h: f32) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))), ..Default::default() };
+        ctx.run_ui(input, |ui| app.ui_inner(ui)).textures_delta.clear();
+    }
+    fn add_collection(app: &mut App, items: Vec<Item>) -> String {
+        let mut c = Collection::new("c");
+        c.item = items;
+        let id = c.id().to_string();
+        app.collections.push(c);
+        id
+    }
+
+    #[test]
+    fn settings_tab_of_a_removed_folder_does_not_panic() {
+        let (mut app, ctx) = test_app();
+        let folder = Item::new_folder("f");
+        let fid = folder.id().to_string();
+        let cid = add_collection(&mut app, vec![folder]);
+        app.open_coll_settings(&cid, Some(fid));
+        frame(&mut app, &ctx, 1280.0, 800.0);
+        app.collections[0].item.clear();
+        frame(&mut app, &ctx, 1280.0, 800.0);
+    }
+}

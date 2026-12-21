@@ -250,6 +250,11 @@ fn coll_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.label("Collection not found");
         return;
     };
+    // the folder can be deleted or moved while its tab is open
+    if iid.as_ref().is_some_and(|f| c.find_path_by_id(f).is_none()) {
+        ui.label("Folder not found (deleted?)");
+        return;
+    }
     let mut changed = false;
     let is_folder = iid.is_some();
     let inherited = if let Some(f) = &iid {
