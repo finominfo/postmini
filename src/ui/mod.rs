@@ -1182,6 +1182,13 @@ impl App {
             Some(i) => i,
             None => return,
         };
+        // the item and everything in it
+        let mut moved = HashSet::new();
+        fn ids(i: &Item, out: &mut HashSet<String>) {
+            out.insert(i.id().to_string());
+            i.item.iter().flatten().for_each(|c| ids(c, out));
+        }
+        ids(&item, &mut moved);
         let (tc, inserted) = match &to {
             Target::Collection(tc) => {
                 let ok = self.coll_mut(tc).map(|c| c.item.push(item.clone())).is_some();
@@ -1219,12 +1226,16 @@ impl App {
             }
         }
         // update origin of open tabs if moved across collections
-        if tc != fc {
+        if tc != fc && inserted {
             for t in &mut self.tabs {
-                if let TabKind::Request(r) = &mut t.kind {
-                    if r.origin.as_ref().map(|o| o.1 == fi).unwrap_or(false) {
-                        r.origin = Some((tc.clone(), fi.clone()));
+                match &mut t.kind {
+                    TabKind::Request(r) => {
+                        if let Some(o) = r.origin.as_mut().filter(|o| o.0 == fc && moved.contains(&o.1)) {
+                            o.0 = tc.clone();
+                        }
                     }
+                    TabKind::Coll(c) if c.coll_id == fc && c.item_id.as_ref().is_some_and(|i| moved.contains(i)) => c.coll_id = tc.clone(),
+                    _ => {}
                 }
             }
         }
@@ -1900,5 +1911,20 @@ mod tests {
         let input = egui::RawInput { events: vec![egui::Event::Text("a".into())], ..Default::default() };
         ctx.run_ui(input, |ui| app.ui_inner(ui)).textures_delta.clear();
         assert!(saved(&app));
+    }
+
+    #[test]
+    fn tabs_follow_a_folder_to_another_collection() {
+        let (mut app, _ctx) = test_app();
+        let it = Item::new_request("r", Request::default());
+        let iid = it.id().to_string();
+        let mut f = Item::new_folder("f");
+        let fid = f.id().to_string();
+        f.item = Some(vec![it]);
+        let a = add_collection(&mut app, vec![f]);
+        let b = add_collection(&mut app, vec![]);
+        app.open_item(&a, &iid);
+        app.drag_move(Target::Item(a, fid), Target::Collection(b.clone()), DropPos::Into);
+        assert!(matches!(&app.tabs[app.active].kind, TabKind::Request(r) if r.origin == Some((b, iid))));
     }
 }
