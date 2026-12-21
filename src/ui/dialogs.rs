@@ -627,8 +627,8 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                                     ui.label("Enabled");
                                     ui.checkbox(&mut c.enabled, "");
                                     ui.end_row();
-                                    ui.label("Host (e.g. api.example.com:443, *.example.com)");
-                                    ui.add_sized([260.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut c.host));
+                                    ui.label("Host (e.g. api.example.com:443, *.example.com)").on_hover_text("The certificate is only sent to matching servers; * means every server");
+                                    ui.add_sized([260.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut c.host).hint_text("required, * = every server"));
                                     ui.end_row();
                                     ui.label("CRT file");
                                     ui.horizontal(|ui| {

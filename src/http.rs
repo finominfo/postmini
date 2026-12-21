@@ -348,8 +348,13 @@ fn tls_cache() -> &'static Mutex<Vec<(TlsKey, Arc<rustls::ClientConfig>)>> {
     &CACHE
 }
 
+/// A certificate without a host is an unfinished setting and is not sent anywhere; `*` means every server.
+fn client_cert_for<'a>(opts: &'a HttpOptions, host: &str, port: u16) -> Option<&'a ClientCert> {
+    opts.client_certs.iter().find(|c| c.enabled && !c.host.trim().is_empty() && host_matches(&c.host, host, port))
+}
+
 pub fn tls_config(opts: &HttpOptions, host: &str, port: u16, alpn_http1: bool) -> Result<Arc<rustls::ClientConfig>, String> {
-    let cert = opts.client_certs.iter().find(|c| c.enabled && host_matches(&c.host, host, port));
+    let cert = client_cert_for(opts, host, port);
     let ca = opts.ca_file.clone().unwrap_or_default();
     let ca_mtime = if ca.is_empty() { None } else { std::fs::metadata(&ca).and_then(|m| m.modified()).ok() };
     let key: TlsKey = (opts.verify_ssl, ca, ca_mtime, alpn_http1);
@@ -989,7 +994,7 @@ fn pool() -> &'static Mutex<Vec<Idle>> {
 /// Everything that makes two connections non-interchangeable.
 fn pool_key(u: &ParsedUrl, opts: &HttpOptions) -> String {
     let proxy = proxy_for(opts, u).map(|(_, url)| url).unwrap_or_default();
-    let cert = opts.client_certs.iter().find(|c| c.enabled && host_matches(&c.host, &u.host, u.port)).map(|c| format!("{}|{}", c.cert_path, c.key_path)).unwrap_or_default();
+    let cert = client_cert_for(opts, &u.host, u.port).map(|c| format!("{}|{}", c.cert_path, c.key_path)).unwrap_or_default();
     format!("{}://{}:{}|{}|{}|{}|{}", u.scheme, u.host, u.port, proxy, opts.verify_ssl, opts.ca_file.as_deref().unwrap_or(""), cert)
 }
 
@@ -1721,5 +1726,13 @@ mod tests {
         assert!(!bypasses("example.com", "badexample.com"));
         assert!(bypasses("::1", "::1"));
         assert!(bypasses("example.com:80", "example.com") && !bypasses("example.com:81", "example.com"));
+    }
+
+    #[test]
+    fn client_certificate_needs_a_host() {
+        let with = |host: &str| HttpOptions { client_certs: vec![ClientCert { host: host.into(), enabled: true, ..Default::default() }], ..Default::default() };
+        for (pattern, sent) in [("", false), ("  ", false), ("*", true), ("example.com", true), ("example.com:443", true), ("other.com", false)] {
+            assert_eq!(client_cert_for(&with(pattern), "example.com", 443).is_some(), sent, "{pattern:?}");
+        }
     }
 }
