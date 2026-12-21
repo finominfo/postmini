@@ -12,6 +12,7 @@ mod model;
 mod prepare;
 mod runner;
 mod script;
+mod secrets;
 mod settings;
 mod storage;
 #[cfg(not(feature = "console"))]

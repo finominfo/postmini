@@ -108,8 +108,14 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                         match target {
                             Target::Collection(c) => {
                                 app.collections.retain(|x| x.id() != c);
-                                app.store.delete_collection(c);
                                 app.dirty_colls.remove(c.as_str());
+                                app.saving.retain(|x| x.0 != *c);
+                                // after a write that is still waiting, which would bring the file back
+                                let id = c.clone();
+                                app.saver.add(&app.store, crate::storage::Saved::Collection(c.clone()), move |s| {
+                                    s.delete_collection(&id);
+                                    Ok(())
+                                });
                                 for t in &mut app.tabs {
                                     if let TabKind::Request(r) = &mut t.kind {
                                         if r.origin.as_ref().map(|o| &o.0 == c).unwrap_or(false) {
@@ -451,7 +457,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                 }
             });
             if !open {
-                app.store.save_jar(&app.jar);
+                app.save_cookies();
             }
         }
         Dialog::AllowFile { tab, path } => {
@@ -726,7 +732,10 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                     }
                     _ => {
                         ui.label(format!("Data directory: {}", app.store.dir.display()));
-                        ui.label(RichText::new("Collections and environments are stored as plain Postman v2.1 JSON files — you can version them with git or open them in Postman.\nPortable mode: create a folder named \"postmini-data\" next to postmini.exe.").small().weak());
+                        ui.label(RichText::new("Collections and environments are stored as plain Postman v2.1 JSON files — you can version them with git or open them in Postman. Tokens and passwords entered in an Authorization tab are part of the collection file: use variables of type \"secret\" for them.\nPortable mode: create a folder named \"postmini-data\" next to postmini.exe.").small().weak());
+                        if cfg!(windows) {
+                            ui.checkbox(&mut s.protect_secrets, "Encrypt secret variables, cookies, history and open tabs with my Windows account").on_hover_text("Other accounts and computers cannot read them, also not from a backup. Not used in portable mode.");
+                        }
                         if ui.button("Open data folder").clicked() {
                             super::files::open_folder(&app.store.dir);
                         }
@@ -735,8 +744,17 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("Save").strong()).clicked() {
+                        let protect = app.settings.protect_secrets != draft.protect_secrets;
                         app.settings = *draft.clone();
-                        app.store.save_settings(&app.settings);
+                        if protect {
+                            // write every file again, in the new form
+                            app.store.set_protect(app.settings.protect_secrets);
+                            app.dirty_envs = app.envs.iter().map(|e| e.id.clone()).collect();
+                            app.dirty_globals = true;
+                            app.dirty_history = true;
+                            app.save_state();
+                        }
+                        app.save_settings();
                         // proxy / certificate changes must not be bypassed by connections opened before them
                         crate::http::close_idle_connections();
                         close = true;

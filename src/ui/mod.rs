@@ -12,6 +12,7 @@ mod widgets;
 
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
@@ -22,7 +23,7 @@ use crate::mock::MockServer;
 use crate::model::{Collection, Environment, Item, Request};
 use crate::runner::{ConsoleEntry, Execution};
 use crate::settings::Settings;
-use crate::storage::{HistoryEntry, State, Store};
+use crate::storage::{HistoryEntry, Saved, Saver, State, Store};
 use crate::vars::{Scope, VarContext};
 
 pub use tabs::{CollTab, EnvTab, RunnerTab, WsTab};
@@ -254,11 +255,16 @@ pub enum SidebarMode {
 
 pub struct App {
     pub store: Store,
+    pub saver: Saver,
+    /// (collection, tab) saved by the user, until the file is written
+    pub saving: Vec<(String, u64)>,
+    /// held while the program runs
+    pub lock: Option<std::fs::File>,
     pub collections: Vec<Collection>,
     pub envs: Vec<Environment>,
     pub globals: Environment,
     pub active_env: Option<String>,
-    pub history: Vec<HistoryEntry>,
+    pub history: Vec<Arc<HistoryEntry>>,
     pub settings: Settings,
     pub jar: CookieJar,
     pub tabs: Vec<Tab>,
@@ -279,6 +285,7 @@ pub struct App {
     pub dirty_globals: bool,
     pub dirty_history: bool,
     pub last_save: Instant,
+    pub last_history_save: Option<Instant>,
     pub last_state_save: Instant,
     pub state_changed: bool,
     pub quicklook: bool,
@@ -286,8 +293,11 @@ pub struct App {
 }
 
 pub fn run() -> Result<(), String> {
-    let store = Store::new(crate::storage::data_dir());
+    let dir = crate::storage::data_dir();
+    let lock = crate::storage::lock(&dir).inspect_err(|e| files::message(e))?;
+    let mut store = Store::new(dir);
     let settings = store.load_settings();
+    store.set_protect(settings.protect_secrets);
     // warm up in the background what the first request would otherwise wait for:
     // the TLS trust store and the OS proxy lookup
     crate::http::prewarm();
@@ -314,7 +324,9 @@ pub fn run() -> Result<(), String> {
                 p.insert(1, "Hack".to_owned());
             }
             cc.egui_ctx.set_fonts(fonts);
-            Ok(Box::new(App::new(store, settings, &cc.egui_ctx)))
+            let mut app = App::new(store, settings, &cc.egui_ctx);
+            app.lock = lock;
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| e.to_string())
@@ -344,8 +356,10 @@ fn icon() -> egui::IconData {
 const CONSOLE_ENTRY: usize = 100_000;
 const CONSOLE_BYTES: usize = 8_000_000;
 const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
-/// Pause after a failed save before it is tried again
 const HISTORY_NO_BODY: &str = "The body of this request was too large for the history and was not kept";
+/// Every send changes the history, and the whole file is written
+const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Pause after a failed save before it is tried again
 const SAVE_RETRY: Duration = Duration::from_secs(10);
 
 impl App {
@@ -353,7 +367,7 @@ impl App {
         let collections = store.load_collections();
         let envs = store.load_environments();
         let globals = store.load_globals();
-        let history: Vec<HistoryEntry> = store.load("history.json");
+        let history = store.load::<Vec<HistoryEntry>>("history.json").into_iter().map(Arc::new).collect();
         let state: State = store.load("state.json");
         let jar = store.jar();
         let mut app = App {
@@ -382,10 +396,17 @@ impl App {
             dirty_globals: false,
             dirty_history: false,
             last_save: Instant::now(),
+            last_history_save: None,
             last_state_save: Instant::now(),
             state_changed: false,
             quicklook: false,
             applied_style: None,
+            saver: {
+                let ctx = ctx.clone();
+                Saver::new(move || ctx.request_repaint())
+            },
+            saving: vec![],
+            lock: None,
             store,
         };
         if app.active_env.as_ref().map(|id| !app.envs.iter().any(|e| &e.id == id)).unwrap_or(false) {
@@ -407,6 +428,11 @@ impl App {
         app.active = saved.active.min(app.tabs.len().saturating_sub(1));
         if app.tabs.is_empty() {
             app.new_request_tab(Item::new_request("Untitled Request", Request::default()), None);
+        }
+        let problems = app.store.take_problems();
+        if !problems.is_empty() {
+            problems.iter().for_each(|p| app.log(ConsoleEntry::new("error", p.clone())));
+            app.dialog = Some(dialogs::Dialog::Text { title: "Some data could not be loaded".into(), text: problems.join("\n\n") });
         }
         app.apply_style(ctx);
         // first-run welcome collection
@@ -503,40 +529,32 @@ impl App {
     }
 
     // ------------------------------------------------------------ persistence
+    /// Hands everything that has changed to the background thread.
     fn save_all(&mut self, force: bool) {
         if !force && self.last_save.elapsed() < Duration::from_millis(800) {
             return;
         }
         self.last_save = Instant::now();
-        // whatever cannot be written stays marked as changed and is tried again later
-        let mut errors = vec![];
         for id in std::mem::take(&mut self.dirty_colls) {
-            if let Some(Err(e)) = self.coll(&id).map(|c| self.store.save_collection(c)) {
-                errors.push(format!("Saving collection failed: {e}"));
-                self.dirty_colls.insert(id);
+            if let Some(c) = self.coll(&id).cloned() {
+                self.saver.add(&self.store, Saved::Collection(id), move |s| s.save_collection(&c));
             }
         }
         for id in std::mem::take(&mut self.dirty_envs) {
-            if let Some(Err(e)) = self.envs.iter().find(|e| e.id == id).map(|e| self.store.save_environment(e)) {
-                errors.push(format!("Saving environment failed: {e}"));
-                self.dirty_envs.insert(id);
+            if let Some(e) = self.envs.iter().find(|e| e.id == id).cloned() {
+                self.saver.add(&self.store, Saved::Environment(id), move |s| s.save_environment(&e));
             }
         }
         if std::mem::take(&mut self.dirty_globals) {
-            if let Err(e) = self.store.save_globals(&self.globals) {
-                errors.push(format!("Saving globals failed: {e}"));
-                self.dirty_globals = true;
-            }
+            let g = self.globals.clone();
+            self.saver.add(&self.store, Saved::Globals, move |s| s.save_globals(&g));
         }
-        if std::mem::take(&mut self.dirty_history) {
-            if let Err(e) = self.store.save("history.json", &self.history) {
-                errors.push(format!("Saving history failed: {e}"));
-                self.dirty_history = true;
-            }
-        }
-        if !errors.is_empty() {
-            self.last_save += SAVE_RETRY;
-            errors.into_iter().for_each(|e| self.error(e));
+        if self.dirty_history && (force || self.last_history_save.is_none_or(|t| t.elapsed() >= HISTORY_SAVE_INTERVAL)) {
+            self.dirty_history = false;
+            self.last_history_save = Some(Instant::now());
+            // shares the entries, so this costs no copy of the requests
+            let h = self.history.clone();
+            self.saver.add(&self.store, Saved::History, move |s| s.save("history.json", &h.iter().map(|e| &**e).collect::<Vec<_>>()));
         }
     }
 
@@ -544,8 +562,7 @@ impl App {
         self.last_state_save = Instant::now();
         self.state_changed = false;
         self.save_all(true);
-        let st = State { active_env: self.active_env.clone(), open_tabs: vec![], expanded: self.expanded.iter().cloned().collect() };
-        let _ = self.store.save("state.json", &st);
+        self.save_active_state();
         let mut saved = SavedTabs { tabs: vec![], active: 0 };
         for (i, t) in self.tabs.iter().enumerate() {
             match &t.kind {
@@ -559,11 +576,72 @@ impl App {
                 _ => {}
             }
         }
-        if let Err(e) = self.store.save("tabs.json", &saved) {
-            self.error(format!("Saving open tabs failed: {e}"));
+        self.saver.add(&self.store, Saved::Tabs, move |s| s.save("tabs.json", &saved));
+        self.save_cookies();
+        self.save_settings();
+    }
+
+    pub fn save_cookies(&self) {
+        let jar = self.jar.clone();
+        self.saver.add(&self.store, Saved::Cookies, move |s| s.save_jar(&jar));
+    }
+    pub fn save_settings(&self) {
+        let settings = self.settings.clone();
+        self.saver.add(&self.store, Saved::Settings, move |s| s.save_settings(&settings));
+    }
+    fn save_active_state(&self) {
+        let st = State { active_env: self.active_env.clone(), open_tabs: vec![], expanded: self.expanded.iter().cloned().collect() };
+        self.saver.add(&self.store, Saved::State, move |s| s.save("state.json", &st));
+    }
+
+    /// Process what the background thread has written.
+    fn poll_saver(&mut self) {
+        for (what, r) in self.saver.finished() {
+            let tabs: Vec<u64> = match &what {
+                Saved::Collection(id) => self.saving.extract_if(.., |s| s.0 == *id).map(|s| s.1).collect(),
+                _ => vec![],
+            };
+            let Err(e) = r else {
+                if !tabs.is_empty() {
+                    self.toast("Saved");
+                }
+                continue;
+            };
+            // what could not be written is marked as changed again and tried again later
+            let name = match what {
+                Saved::Collection(id) => {
+                    if self.coll(&id).is_some() {
+                        self.dirty_colls.insert(id);
+                    }
+                    for t in &mut self.tabs {
+                        if let TabKind::Request(r) = &mut t.kind {
+                            r.dirty |= tabs.contains(&t.id);
+                        }
+                    }
+                    "collection"
+                }
+                Saved::Environment(id) => {
+                    if self.envs.iter().any(|e| e.id == id) {
+                        self.dirty_envs.insert(id);
+                    }
+                    "environment"
+                }
+                Saved::Globals => {
+                    self.dirty_globals = true;
+                    "globals"
+                }
+                Saved::History => {
+                    self.dirty_history = true;
+                    "history"
+                }
+                Saved::Tabs => "open tabs",
+                Saved::Settings => "settings",
+                // written together with the tabs: one message is enough
+                Saved::State | Saved::Cookies => continue,
+            };
+            self.last_save = Instant::now() + SAVE_RETRY;
+            self.error(format!("Saving {name} failed: {e}"));
         }
-        self.store.save_jar(&self.jar);
-        self.store.save_settings(&self.settings);
     }
 
     /// Requests may read this file from now on.
@@ -739,7 +817,7 @@ impl App {
                     body_omitted: false,
                 };
                 entry.drop_large_body();
-                self.history.insert(0, entry);
+                self.history.insert(0, Arc::new(entry));
                 let lim = self.settings.history_limit.max(10);
                 self.history.truncate(lim);
                 self.dirty_history = true;
@@ -789,14 +867,11 @@ impl App {
                 if ok {
                     self.dirty_colls.insert(cid.clone());
                     self.save_all(true);
-                    if self.dirty_colls.contains(&cid) {
-                        // the error was reported by save_all
-                        return;
-                    }
+                    // "Saved" is shown when the file is written; an error marks the tab as changed again
+                    self.saving.push((cid, tab_id));
                     if let TabKind::Request(r) = &mut self.tabs[i].kind {
                         r.dirty = false;
                     }
-                    self.toast("Saved");
                 } else {
                     self.dialog = Some(dialogs::Dialog::save_as(tab_id, &self.tabs[i]));
                 }
@@ -976,7 +1051,7 @@ impl App {
             }
             Action::SetActiveEnv(id) => {
                 self.active_env = id;
-                let _ = self.store.save("state.json", &State { active_env: self.active_env.clone(), open_tabs: vec![], expanded: self.expanded.iter().cloned().collect() });
+                self.save_active_state();
             }
             Action::DuplicateEnv(id) => {
                 if let Some(e) = self.envs.iter().find(|e| e.id == id).cloned() {
@@ -989,7 +1064,13 @@ impl App {
             }
             Action::DeleteEnv(id) => {
                 self.envs.retain(|e| e.id != id);
-                self.store.delete_environment(&id);
+                self.dirty_envs.remove(&id);
+                // after a write that is still waiting, which would bring the file back
+                let i2 = id.clone();
+                self.saver.add(&self.store, Saved::Environment(id.clone()), move |s| {
+                    s.delete_environment(&i2);
+                    Ok(())
+                });
                 if self.active_env.as_deref() == Some(&id) {
                     self.active_env = None;
                 }
@@ -1710,6 +1791,7 @@ impl eframe::App for App {
             m.stop();
         }
         self.save_state();
+        self.saver.flush();
     }
 }
 
@@ -1718,6 +1800,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.apply_style(&ctx);
         self.poll();
+        self.poll_saver();
         for i in 0..self.tabs.len() {
             tabs::poll_runner(self, i);
         }
@@ -1927,12 +2010,19 @@ mod tests {
         std::fs::write(&app.store.dir, "").unwrap();
         app.dirty_globals = true;
         app.save_tab(id);
+        app.saver.flush();
+        app.poll_saver();
+        assert!(app.toasts.iter().any(|t| t.0.contains("failed")));
         assert!(matches!(&app.tabs[app.active].kind, TabKind::Request(r) if r.dirty));
         assert!(app.dirty_colls.contains(&cid) && app.dirty_globals);
         assert!(!app.toasts.iter().any(|t| t.0 == "Saved"));
         std::fs::remove_file(&app.store.dir).unwrap();
-        app.save_all(true);
-        assert!(app.dirty_colls.is_empty() && !app.dirty_globals);
+        app.save_tab(id);
+        app.saver.flush();
+        app.poll_saver();
+        assert!(app.dirty_colls.is_empty() && !app.dirty_globals && app.saving.is_empty());
+        assert!(app.toasts.iter().any(|t| t.0 == "Saved"));
+        assert!(matches!(&app.tabs[app.active].kind, TabKind::Request(r) if !r.dirty));
         assert_eq!(app.store.load_collections().len(), 1);
     }
 
@@ -1972,6 +2062,65 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).expect("the request is still running in the background");
     }
 
+    /// Every send changes the history: the file must not be written every time.
+    #[test]
+    fn history_is_saved_at_intervals_and_on_exit() {
+        let (mut app, _ctx) = test_app();
+        let cid = add_collection(&mut app, vec![]);
+        let stored = |app: &App| {
+            app.saver.flush();
+            app.store.load::<Vec<HistoryEntry>>("history.json").len()
+        };
+        for want in [1, 1] {
+            let r = result_of(&app, &cid, &[]);
+            app.finish_send(0, r);
+            app.last_save = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+            app.save_all(false);
+            assert_eq!(stored(&app), want);
+        }
+        assert!(app.dirty_history);
+        eframe::App::on_exit(&mut app, None);
+        assert_eq!(stored(&app), 2);
+    }
+
+    #[test]
+    fn a_foreign_file_is_sent_only_after_consent() {
+        let (mut app, ctx) = test_app();
+        app.settings.proxy_mode = "none".into();
+        let f = app.store.dir.join("private.txt").to_string_lossy().into_owned();
+        std::fs::write(&f, "x").unwrap();
+        let body = serde_json::from_value(serde_json::json!({ "mode": "file", "file": { "src": f } })).unwrap();
+        let id = app.new_request_tab(Item::new_request("r", Request { method: "POST".into(), url: crate::model::Url::from_raw("http://127.0.0.1:1/"), body: Some(body), ..Default::default() }), None);
+        let run = |app: &mut App| {
+            app.send(id, &ctx);
+            let t = Instant::now();
+            while app.tabs.iter().any(|t| matches!(&t.kind, TabKind::Request(r) if r.inflight.is_some())) {
+                assert!(t.elapsed().as_secs() < 10);
+                std::thread::sleep(Duration::from_millis(5));
+                frame(app, &ctx, 1280.0, 800.0);
+            }
+        };
+        run(&mut app);
+        assert!(matches!(&app.dialog, Some(dialogs::Dialog::AllowFile { tab, path }) if *tab == id && *path == f));
+        app.dialog = None;
+        app.allow_file(f);
+        run(&mut app);
+        let TabKind::Request(r) = &app.tabs.iter().find(|t| t.id == id).unwrap().kind else { panic!() };
+        let e = r.result.as_ref().unwrap().exec.error.clone().unwrap();
+        assert!(app.dialog.is_none() && !e.contains("not allowed"), "{e}");
+    }
+
+    #[test]
+    fn unreadable_files_are_shown_at_the_start() {
+        let dir = std::env::temp_dir().join(format!("postmini-test-{}", crate::model::new_id()));
+        let store = Store::new(dir);
+        std::fs::write(store.dir.join("collections/mine.json"), "{").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(store, Settings::default(), &ctx);
+        assert!(matches!(&app.dialog, Some(dialogs::Dialog::Text { text, .. }) if text.contains("mine.json")));
+        frame(&mut app, &ctx, 1280.0, 800.0);
+    }
+
     #[test]
     fn vanished_worker_does_not_leave_a_spinner() {
         let (mut app, ctx) = test_app();
@@ -1989,7 +2138,10 @@ mod tests {
         let (mut app, ctx) = test_app();
         app.new_request_tab(Item::new_request("unsaved work", Request::default()), None);
         app.last_state_save = Instant::now().checked_sub(STATE_SAVE_INTERVAL).unwrap();
-        let saved = |app: &App| app.store.load::<SavedTabs>("tabs.json").tabs.iter().any(|t| t.item.name == "unsaved work");
+        let saved = |app: &App| {
+            app.saver.flush();
+            app.store.load::<SavedTabs>("tabs.json").tabs.iter().any(|t| t.item.name == "unsaved work")
+        };
         // nothing happens without input: an idle window does not write
         frame(&mut app, &ctx, 1280.0, 800.0);
         assert!(!saved(&app));

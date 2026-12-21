@@ -67,6 +67,16 @@ pub fn take_chosen() -> Vec<String> {
     std::mem::take(&mut *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Shown before there is a window
+pub fn message(text: &str) {
+    #[cfg(windows)]
+    {
+        let _ = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("postmini").set_description(text).show();
+    }
+    #[cfg(not(windows))]
+    let _ = text;
+}
+
 pub fn open_folder(path: &std::path::Path) {
     #[cfg(windows)]
     {

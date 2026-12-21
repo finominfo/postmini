@@ -49,7 +49,7 @@ dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", optional = true, default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Security_Cryptography", "Win32_Foundation"] }
 
 [profile.release]
 # Most of the binary is GUI toolkit, windowing and text-shaping code that is nowhere near a
