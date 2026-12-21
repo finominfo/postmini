@@ -116,6 +116,13 @@ pub struct ReqTab {
 }
 
 impl ReqTab {
+    /// The sections share the bulk edit state, so its text must not be carried over to another table.
+    pub fn set_section(&mut self, s: ReqSection) {
+        if self.section != s {
+            self.section = s;
+            self.bulk = false;
+        }
+    }
     pub fn new(item: Item, origin: Option<(String, String)>) -> Self {
         ReqTab {
             item,
@@ -1942,5 +1949,21 @@ mod tests {
         frame(&mut app, &ctx, 1280.0, 800.0);
         let TabKind::Coll(t) = &app.tabs[app.active].kind else { panic!() };
         assert!(t.vars_kv.as_ref().unwrap().iter().any(|k| k.key == "token"));
+    }
+
+    #[test]
+    fn bulk_edit_does_not_leak_into_another_section() {
+        let (mut app, ctx) = test_app();
+        if let TabKind::Request(r) = &mut app.tabs[0].kind {
+            r.set_section(ReqSection::Params);
+            r.bulk = true;
+            r.bulk_text = "a:1".into();
+            r.set_section(ReqSection::Headers);
+            assert!(!r.bulk);
+            r.bulk = true;
+            r.set_section(ReqSection::Headers);
+            assert!(r.bulk);
+        }
+        frame(&mut app, &ctx, 1280.0, 800.0);
     }
 }

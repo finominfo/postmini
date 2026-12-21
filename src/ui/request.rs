@@ -606,7 +606,7 @@ fn request_config(ui: &mut Ui, tab: &mut super::ReqTab, vars: &VarContext, dark:
             (ReqSection::Docs, "Docs".to_string()),
         ] {
             if ui.selectable_label(tab.section == sec, label).clicked() {
-                tab.section = sec;
+                tab.set_section(sec);
             }
         }
     });
@@ -754,6 +754,8 @@ pub fn body_editor(ui: &mut Ui, body: &mut Option<Body>, bulk: &mut bool, bulk_t
         }
     });
     if mode != old {
+        // the bulk text belongs to the table shown before
+        *bulk = false;
         let b = body.get_or_insert_with(Body::default);
         b.mode = if mode == "none" { String::new() } else { mode.clone() };
         if mode == "graphql" && b.graphql.is_none() {
