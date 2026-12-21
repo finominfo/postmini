@@ -28,9 +28,9 @@ impl Scope {
         self.vars.iter().rev().find(|(key, _, en)| *en && key == k).map(|(_, v, _)| v)
     }
     pub fn set(&mut self, k: &str, v: Value) {
-        if let Some(e) = self.vars.iter_mut().rev().find(|(key, _, _)| key == k) {
+        // like Postman: a disabled entry is never changed, a new one is added next to it
+        if let Some(e) = self.vars.iter_mut().rev().find(|(key, _, en)| *en && key == k) {
             e.1 = v;
-            e.2 = true;
         } else {
             self.vars.push((k.to_string(), v, true));
         }
@@ -57,8 +57,11 @@ impl Scope {
     /// Write values back into an environment (preserving types/secret flags)
     pub fn write_env(&self, e: &mut Environment) {
         let mut out: Vec<EnvVar> = Vec::new();
+        let mut old = std::mem::take(&mut e.values);
         for (k, v, en) in &self.vars {
-            let mut ev = e.values.iter().find(|x| &x.key == k).cloned().unwrap_or_else(|| EnvVar::new(k, ""));
+            // the same key can occur several times (usually with one of them enabled)
+            let i = old.iter().position(|x| &x.key == k && x.enabled == *en).or_else(|| old.iter().position(|x| &x.key == k));
+            let mut ev = i.map(|i| old.remove(i)).unwrap_or_else(|| EnvVar::new(k, ""));
             ev.value = v.clone();
             ev.enabled = *en;
             out.push(ev);
@@ -68,7 +71,8 @@ impl Scope {
     pub fn write_vars(&self, vars: &mut Vec<Variable>) {
         let mut out = Vec::new();
         for (k, v, en) in &self.vars {
-            let mut nv = vars.iter().find(|x| &x.key == k).cloned().unwrap_or_else(|| Variable { key: k.clone(), ..Default::default() });
+            let i = vars.iter().position(|x| &x.key == k && x.disabled != *en).or_else(|| vars.iter().position(|x| &x.key == k));
+            let mut nv = i.map(|i| vars.remove(i)).unwrap_or_else(|| Variable { key: k.clone(), ..Default::default() });
             nv.value = v.clone();
             nv.disabled = !*en;
             out.push(nv);
@@ -409,5 +413,18 @@ mod tests {
         assert_eq!(c.resolve("{{host}}/a/{{missing}}"), "https://x.com/a/{{missing}}");
         assert_eq!(c.resolve("{{$guid}}").len(), 36);
         assert!(c.resolve("{{$randomInt}}").parse::<u32>().is_ok());
+    }
+
+    #[test]
+    fn disabled_duplicate_is_kept() {
+        let mut e = Environment::new("e");
+        e.values = vec![EnvVar::new("host", "dev"), EnvVar { enabled: false, kind: "secret".into(), ..EnvVar::new("host", "prod") }];
+        let mut s = Scope::from_env(&e);
+        // what every script run does with the unchanged scope
+        let j = s.to_json();
+        s.update_from_json(&j);
+        s.write_env(&mut e);
+        let got: Vec<_> = e.values.iter().map(|v| (value_to_string(&v.value), v.enabled, v.kind.clone())).collect();
+        assert_eq!(got, vec![("dev".to_string(), true, "default".to_string()), ("prod".to_string(), false, "secret".to_string())]);
     }
 }
