@@ -556,6 +556,7 @@ fn tcp_connect(addrs: &[SocketAddr], deadline: &Deadline) -> Result<TcpStream, S
     let mut queue = addrs.iter().take(6);
     let mut pending = 0usize;
     let mut last = String::from("no address to connect to");
+    let mut refused = false;
     loop {
         let wait = match queue.next() {
             Some(&a) => {
@@ -582,7 +583,11 @@ fn tcp_connect(addrs: &[SocketAddr], deadline: &Deadline) -> Result<TcpStream, S
             Ok((_, Ok(s))) => return Ok(ready(s)),
             Ok((a, Err(e))) => {
                 pending -= 1;
-                last = connect_err(&e, &a);
+                // the attempts race: "refused" tells more than e.g. a missing IPv6 network, whichever ends last
+                if !refused {
+                    last = connect_err(&e, &a);
+                    refused = e.kind() == io::ErrorKind::ConnectionRefused;
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(last),
