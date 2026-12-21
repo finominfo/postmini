@@ -122,8 +122,28 @@ pub fn is_curl(s: &str) -> bool {
     t.starts_with("curl ") || t.starts_with("curl.exe ") || t.starts_with("curl\n")
 }
 
+/// Split combined short options: `-sSLXPOST` is `-s -S -L -X POST`, `-d{}` is `-d {}`.
+fn split_short_options(t: &str) -> Option<Vec<String>> {
+    const WITH_VALUE: &str = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
+    if !t.starts_with('-') || t.starts_with("--") || t.chars().count() <= 2 {
+        return None;
+    }
+    let mut out = vec![];
+    for (i, c) in t.char_indices().skip(1) {
+        out.push(format!("-{c}"));
+        if WITH_VALUE.contains(c) {
+            let value = &t[i + c.len_utf8()..];
+            if !value.is_empty() {
+                out.push(value.to_string());
+            }
+            break;
+        }
+    }
+    Some(out)
+}
+
 pub fn parse_curl(cmd: &str) -> Result<Request, String> {
-    let toks = tokenize(cmd.trim());
+    let mut toks = tokenize(cmd.trim());
     if toks.is_empty() || !(toks[0] == "curl" || toks[0] == "curl.exe") {
         return Err("Not a curl command".into());
     }
@@ -137,8 +157,11 @@ pub fn parse_curl(cmd: &str) -> Result<Request, String> {
     let mut auth: Option<Auth> = None;
     let mut upload: Option<String> = None;
     let mut i = 1;
-    let takes_arg = ["-o", "--output", "-m", "--max-time", "--connect-timeout", "-x", "--proxy", "--cacert", "--cert", "--key", "-w", "--write-out", "-c", "--cookie-jar", "-r", "--range", "--retry", "-E", "--limit-rate", "-Y", "-y", "--proxy-user", "-U", "--resolve", "--interface", "--max-redirs"];
+    let takes_arg = ["-o", "--output", "-m", "--max-time", "--connect-timeout", "-x", "--proxy", "--cacert", "--cert", "--key", "-w", "--write-out", "-c", "--cookie-jar", "-r", "--range", "--retry", "-E", "--limit-rate", "-Y", "-y", "--proxy-user", "-U", "--resolve", "--interface", "--max-redirs", "-C", "-D", "-K", "-P", "-Q", "-t", "-z"];
     while i < toks.len() {
+        if let Some(split) = split_short_options(&toks[i]) {
+            toks.splice(i..=i, split);
+        }
         let t = toks[i].clone();
         let mut next = || {
             i += 1;
@@ -239,23 +262,6 @@ pub fn parse_curl(cmd: &str) -> Result<Request, String> {
             f if takes_arg.contains(&f) => {
                 if inline.is_none() {
                     next();
-                }
-            }
-            f if f.starts_with('-') && f.len() > 2 && !f.starts_with("--") => {
-                // combined short flags like -sSL ; if ends with X/H/d take next
-                let last = f.chars().last().unwrap();
-                if matches!(last, 'X' | 'H' | 'd' | 'u' | 'o' | 'F' | 'b' | 'A' | 'e' | 'm' | 'x') {
-                    let v = next();
-                    match last {
-                        'X' => method = Some(v.to_uppercase()),
-                        'H' => {
-                            if let Some((k, vv)) = v.split_once(':') {
-                                headers.push(KV::new(k.trim(), vv.trim()));
-                            }
-                        }
-                        'd' => data.push(v),
-                        _ => {}
-                    }
                 }
             }
             f if f.starts_with('-') => {}
@@ -718,6 +724,19 @@ mod tests {
         let r = parse_curl("curl -u user:pw -F 'file=@/tmp/a.txt' -F name=joe http://h/up").unwrap();
         assert_eq!(r.auth.unwrap().get("username"), "user");
         assert_eq!(r.body.unwrap().formdata.len(), 2);
+    }
+
+    #[test]
+    fn curl_attached_short_options() {
+        let r = parse_curl("curl -XPOST -H'X-A: 1' -d'{\"a\":1}' http://h/x").unwrap();
+        assert_eq!(r.method, "POST");
+        assert_eq!((r.header[0].key.as_str(), r.header[0].value.as_str()), ("X-A", "1"));
+        assert_eq!(r.body.unwrap().raw.as_deref(), Some("{\"a\":1}"));
+        let r = parse_curl("curl -sSLXPUT -uuser:pw -kI http://h/").unwrap();
+        assert_eq!(r.auth.unwrap().get("password"), "pw");
+        assert_eq!(r.method, "HEAD");
+        assert_eq!(parse_curl("curl -sXDELETE http://h/").unwrap().method, "DELETE");
+        assert_eq!(parse_curl("curl -sSo /dev/null http://h/").unwrap().url.raw, "http://h/");
     }
 }
 
