@@ -453,8 +453,12 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                     ui.end_row();
                 });
                 if ui.button("Start").clicked() {
+                    let (Ok(p), Ok(ms)) = (port.trim().parse::<u16>(), delay.trim().parse::<u64>()) else {
+                        actions.push(Action::Error("Port (0-65535) and delay must be numbers".into()));
+                        return;
+                    };
                     if let Some(c) = app.coll(coll_id) {
-                        match crate::mock::start(c, port.trim().parse().unwrap_or(0), delay.trim().parse().unwrap_or(0)) {
+                        match crate::mock::start(c, p, ms) {
                             Ok(m) => {
                                 let name = c.info.name.clone();
                                 actions.push(Action::Toast(format!("Mock server running at {}", m.url())));
