@@ -581,4 +581,16 @@ mod tests {
         v.globals.set("payload", Value::String("{\"a\": \"x\ny\\\\z\"}".into()));
         assert_eq!(send_and_get("{ url: URL, method: 'POST', body: { mode: 'raw', raw: '{{payload}}' } }", &mut v), "{\"a\": \"x\ny\\\\z\"}");
     }
+
+    #[test]
+    fn send_request_accepts_a_string_body() {
+        assert_eq!(send_and_get("{ url: URL, method: 'POST', body: 'hello' }", &mut VarContext::default()), "hello");
+    }
+    #[test]
+    fn string_timer_delay_is_a_number() {
+        let t = Instant::now();
+        let r = run_script("await new Promise(function (r) { setTimeout(r, '20'); }); pm.test('ok', function () {});", &mut VarContext::default());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
 }

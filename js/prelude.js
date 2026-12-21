@@ -32,8 +32,8 @@ globalThis.__setup = function (G) {
 
   // ------------------------------------------------------------ timers (virtual queue, real waiting)
   var timers = [], timerSeq = 1, now0 = Date.now();
-  G.setTimeout = function (fn, ms) { var args = Array.prototype.slice.call(arguments, 2); var id = timerSeq++; timers.push({ id: id, at: Date.now() + (ms || 0), fn: fn, args: args, iv: 0 }); return id; };
-  G.setInterval = function (fn, ms) { var args = Array.prototype.slice.call(arguments, 2); var id = timerSeq++; timers.push({ id: id, at: Date.now() + (ms || 0), fn: fn, args: args, iv: Math.max(ms || 0, 1) }); return id; };
+  G.setTimeout = function (fn, ms) { var args = Array.prototype.slice.call(arguments, 2); var id = timerSeq++; timers.push({ id: id, at: Date.now() + (+ms || 0), fn: fn, args: args, iv: 0 }); return id; };
+  G.setInterval = function (fn, ms) { var args = Array.prototype.slice.call(arguments, 2); var id = timerSeq++; timers.push({ id: id, at: Date.now() + (+ms || 0), fn: fn, args: args, iv: Math.max(+ms || 0, 1) }); return id; };
   G.setImmediate = function (fn) { return G.setTimeout.apply(null, [fn, 0].concat(Array.prototype.slice.call(arguments, 1))); };
   G.clearTimeout = G.clearInterval = G.clearImmediate = function (id) { timers = timers.filter(function (t) { return t.id !== id; }); };
   G.__runNextTimer = function () {
@@ -318,6 +318,7 @@ globalThis.__setup = function (G) {
     if (typeof hs === 'string') hs = hs.split('\n').filter(Boolean).map(function (l) { var i = l.indexOf(':'); return { key: l.slice(0, i).trim(), value: l.slice(i + 1).trim() }; });
     this.headers = hs instanceof PList ? hs : mkHeaders(hs);
     var b = def.body || null;
+    if (typeof b === 'string') b = { mode: 'raw', raw: b };
     if (b) {
       this.body = {
         mode: b.mode, raw: b.raw, graphql: b.graphql, file: b.file, options: b.options, disabled: b.disabled,
