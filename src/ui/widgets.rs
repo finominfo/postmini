@@ -245,7 +245,7 @@ pub fn kv_table(ui: &mut Ui, id: &str, rows: &mut Vec<KV>, opts: &KvOpts, bulk: 
                         changed = true;
                     }
                     if super::files::can_browse() && ui.small_button("Select…").clicked() {
-                        if let Some(f) = super::files::pick_file(&[]) {
+                        if let Some(f) = super::files::pick_upload() {
                             row.src = Some(serde_json::Value::String(f));
                             changed = true;
                         }

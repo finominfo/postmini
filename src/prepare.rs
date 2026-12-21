@@ -65,6 +65,42 @@ pub fn resolve_file_path(p: &str, settings: &Settings) -> std::path::PathBuf {
     }
 }
 
+const DENIED: &str = "File access not allowed: ";
+
+/// The file named in an error of `read_upload`, if the user could allow it
+pub fn denied_file(error: &str) -> Option<String> {
+    error.strip_prefix(DENIED)?.lines().next().map(String::from)
+}
+
+/// A collection can come from anywhere, so its requests and scripts may send only files below the
+/// working directory and files the user has chosen, unless the settings allow every file.
+fn may_read(path: &std::path::Path, settings: &Settings) -> bool {
+    let raw = path.to_string_lossy();
+    if settings.read_any_file || settings.allowed_files.iter().any(|a| *a == raw) {
+        return true;
+    }
+    // even looking at a network path sends the Windows credentials to its server
+    let network = |p: &str| p.starts_with("\\\\") || p.starts_with("//");
+    if network(&raw) && !network(&settings.working_dir) {
+        return false;
+    }
+    let Ok(real) = path.canonicalize() else {
+        // reading it fails too, with the reason
+        return true;
+    };
+    let is = |p: &str, below: bool| !p.is_empty() && !(network(p) && !network(&raw)) && std::path::Path::new(p).canonicalize().is_ok_and(|p| if below { real.starts_with(p) } else { real == p });
+    is(&settings.working_dir, true) || settings.allowed_files.iter().any(|a| is(a, false))
+}
+
+fn read_upload(p: &str, settings: &Settings, what: &str) -> Result<(std::path::PathBuf, Vec<u8>), String> {
+    let path = resolve_file_path(p, settings);
+    if !may_read(&path, settings) {
+        return Err(format!("{DENIED}{}\nIt is not in the working directory. Allow it when you send the request, or in Settings; on the command line use --working-dir or --insecure-file-read.", path.display()));
+    }
+    let data = std::fs::read(&path).map_err(|e| format!("Cannot read {what} {}: {e}", path.display()))?;
+    Ok((path, data))
+}
+
 /// Resolve URL with variables and :path variables
 pub fn resolve_url(r: &Request, vars: &VarContext) -> String {
     let raw = vars.resolve(&r.url.raw);
@@ -179,8 +215,7 @@ pub fn prepare(r: &Request, auth_def: Option<&Auth>, vars: &VarContext, behavior
                                 if i > 0 {
                                     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
                                 }
-                                let path = resolve_file_path(&vars.resolve(p), settings);
-                                let data = std::fs::read(&path).map_err(|e| format!("Cannot read form-data file {}: {e}", path.display()))?;
+                                let (path, data) = read_upload(&vars.resolve(p), settings, "form-data file")?;
                                 let fname = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                                 let ct = kv.content_type.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| mime_for_path(&fname).to_string());
                                 body.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{fname}\"\r\nContent-Type: {ct}\r\n\r\n").as_bytes());
@@ -207,8 +242,7 @@ pub fn prepare(r: &Request, auth_def: Option<&Auth>, vars: &VarContext, behavior
                 "file" => {
                     let src = vars.resolve(&b.file_src());
                     if !src.is_empty() {
-                        let path = resolve_file_path(&src, settings);
-                        body = std::fs::read(&path).map_err(|e| format!("Cannot read binary body file {}: {e}", path.display()))?;
+                        body = read_upload(&src, settings, "binary body file")?.1;
                         if !has(&headers, "content-type") {
                             headers.push(("Content-Type".into(), mime_for_path(&src).into()));
                         }
@@ -286,6 +320,7 @@ pub fn send(p: &Prepared) -> Result<HttpResponse, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     #[test]
     fn file_paths_are_resolved() {
         let f = std::env::temp_dir().join(format!("postmini-test-{}", crate::model::new_id()));
@@ -294,8 +329,38 @@ mod tests {
         vars.globals.set("file", Value::String(f.to_string_lossy().into_owned()));
         for body in [r#"{"mode":"formdata","formdata":[{"key":"f","type":"file","src":"{{file}}"}]}"#, r#"{"mode":"file","file":{"src":"{{file}}"}}"#] {
             let r = Request { method: "POST".into(), url: crate::model::Url::from_raw("http://h/"), body: serde_json::from_str(body).unwrap(), ..Default::default() };
-            let p = prepare(&r, None, &vars, &Map::new(), &Settings::default(), None).map_err(|e| panic!("{e}")).unwrap();
+            let s = Settings { allowed_files: vec![f.to_string_lossy().into_owned()], ..Default::default() };
+            let p = prepare(&r, None, &vars, &Map::new(), &s, None).map_err(|e| panic!("{e}")).unwrap();
             assert!(String::from_utf8_lossy(&p.req.body).contains("content"));
+        }
+    }
+
+    #[test]
+    fn only_files_of_the_working_directory_or_chosen_ones_are_read() {
+        let dir = std::env::temp_dir().join(format!("postmini-test-{}", crate::model::new_id()));
+        std::fs::create_dir_all(dir.join("work/sub")).unwrap();
+        for f in ["work/a.txt", "work/sub/b.txt", "secret.txt"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let path = |f: &str| dir.join(f).to_string_lossy().into_owned();
+        let work = Settings { working_dir: path("work"), ..Default::default() };
+        let ok = |p: &str, s: &Settings| read_upload(p, s, "file").is_ok();
+        assert!(ok("a.txt", &work) && ok("sub/b.txt", &work) && ok(&path("work/a.txt"), &work) && ok("sub/../a.txt", &work));
+        assert!(!ok("../secret.txt", &work) && !ok(&path("secret.txt"), &work) && !ok(&path("work/../secret.txt"), &work));
+        // without a working directory every file needs the user's consent
+        assert!(!ok(&path("work/a.txt"), &Settings::default()));
+        assert!(ok(&path("secret.txt"), &Settings { allowed_files: vec![path("secret.txt")], ..Default::default() }));
+        assert!(ok(&path("secret.txt"), &Settings { read_any_file: true, ..Default::default() }));
+        let e = read_upload(&path("secret.txt"), &work, "file").unwrap_err();
+        assert_eq!(denied_file(&e), Some(path("secret.txt")));
+        assert!(read_upload("missing.txt", &work, "file").unwrap_err().starts_with("Cannot read"));
+        let t = Instant::now();
+        assert!(denied_file(&read_upload(r"\\192.0.2.1\share\x", &Settings::default(), "file").unwrap_err()).is_some());
+        assert!(t.elapsed().as_millis() < 500, "the server was contacted");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("secret.txt"), dir.join("work/link")).unwrap();
+            assert!(!ok("link", &work));
         }
     }
 }

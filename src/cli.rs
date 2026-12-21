@@ -35,7 +35,8 @@ RUN OPTIONS:
       --export-collection <file>   write collection with final collection variables
       --reporter-json-export <file>   JSON summary report
       --reporter-junit-export <file>  JUnit XML report
-      --working-dir <dir>          base directory for file uploads
+      --working-dir <dir>          base directory for file uploads (default: current directory)
+      --insecure-file-read         let requests and scripts send files outside of it
       --ssl-client-cert <file> --ssl-client-key <file>
       --ssl-extra-ca-certs <file>
       --proxy <url>                proxy URL (http/socks5)
@@ -142,6 +143,8 @@ fn run(args: &[String]) -> Result<i32, String> {
                 let _ = val(&mut i)?;
             }
             "--working-dir" => settings.working_dir = val(&mut i)?,
+            "--insecure-file-read" => settings.read_any_file = true,
+            "--no-insecure-file-read" => settings.read_any_file = false,
             "--ssl-client-cert" => cert = Some(val(&mut i)?),
             "--ssl-client-key" => key = Some(val(&mut i)?),
             "--ssl-extra-ca-certs" => settings.ca_file = val(&mut i)?,
@@ -159,6 +162,9 @@ fn run(args: &[String]) -> Result<i32, String> {
             _ => coll_path = Some(a.to_string()),
         }
         i += 1;
+    }
+    if settings.working_dir.is_empty() {
+        settings.working_dir = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     }
     if let Some(c) = cert {
         settings.client_certs.push(crate::http::ClientCert { host: "*".into(), cert_path: c, key_path: key.unwrap_or_default(), enabled: true });

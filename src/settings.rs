@@ -26,6 +26,9 @@ pub struct Settings {
     pub history_limit: usize,
     pub script_timeout_ms: u64,
     pub working_dir: String,
+    /// files outside the working directory that requests may send, chosen by the user
+    pub allowed_files: Vec<String>,
+    pub read_any_file: bool,
     pub auto_save: bool,
     pub wrap_body: bool,
 }
@@ -53,6 +56,8 @@ impl Default for Settings {
             history_limit: 300,
             script_timeout_ms: 10_000,
             working_dir: String::new(),
+            allowed_files: vec![],
+            read_any_file: false,
             auto_save: false,
             wrap_body: false,
         }

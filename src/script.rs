@@ -45,6 +45,8 @@ pub struct ScriptResult {
     pub skip: bool,
     pub request: Option<Value>,
     pub visualizer: Option<Value>,
+    /// the body given in `ScriptRun`
+    pub body: Vec<u8>,
 }
 
 pub struct ScriptRun<'a> {
@@ -52,32 +54,35 @@ pub struct ScriptRun<'a> {
     pub scripts: &'a [(String, String)],
     pub request: Value,
     pub response: Option<Value>,
+    /// The response body. It is lent to the script and handed back in the result: scripts read it
+    /// through functions, so that a large body is not copied several times for nothing.
+    pub body: Vec<u8>,
     pub cookies: Value,
     pub info: Value,
     pub settings: &'a Settings,
     pub jar: Option<CookieJar>,
 }
 
-/// Response representation passed to scripts (pm.response)
+fn is_binary(ct: &str) -> bool {
+    !(ct.is_empty() || ct.contains("json") || ct.contains("text") || ct.contains("xml") || ct.contains("javascript") || ct.contains("html") || ct.contains("x-www-form-urlencoded"))
+}
+
+/// Response representation passed to scripts (pm.response), without the body
 pub fn response_json(r: &HttpResponse) -> Value {
     let headers: Vec<Value> = r.headers.iter().map(|(k, v)| json!({"key": k, "value": v})).collect();
-    let text = r.text();
-    let ct = r.content_type();
-    let binary = !(ct.is_empty() || ct.contains("json") || ct.contains("text") || ct.contains("xml") || ct.contains("javascript") || ct.contains("html") || ct.contains("x-www-form-urlencoded"));
-    let mut v = json!({
+    json!({
         "code": r.status,
         "status": r.reason,
         "header": headers,
-        "body": text,
         "responseTime": r.timings.total_ms.round() as i64,
         "responseSize": r.body.len(),
         "cookies": parse_set_cookies(r),
-    });
-    if binary {
-        use base64::Engine;
-        v["bodyBase64"] = Value::String(base64::engine::general_purpose::STANDARD.encode(&r.body));
-    }
-    v
+    })
+}
+
+fn base64(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(b)
 }
 
 pub fn parse_set_cookies(r: &HttpResponse) -> Value {
@@ -111,21 +116,18 @@ fn vars_json(v: &VarContext) -> Value {
     })
 }
 
-fn native_send(def: &str, settings: &Settings, jar: Option<CookieJar>) -> String {
-    let r: crate::model::Request = match serde_json::from_str(def) {
-        Ok(r) => r,
-        Err(e) => return json!({"error": format!("Invalid request: {e}")}).to_string(),
-    };
+/// Returns the response without its body, and the body
+fn native_send(def: &str, settings: &Settings, jar: Option<CookieJar>) -> Result<(Value, Vec<u8>), String> {
+    let r: crate::model::Request = serde_json::from_str(def).map_err(|e| format!("Invalid request: {e}"))?;
     let empty = VarContext::default();
     let auth = r.auth.clone();
-    let prepared = match crate::prepare::prepare(&r, auth.as_ref(), &empty, &serde_json::Map::new(), settings, jar) {
-        Ok(p) => p,
-        Err(e) => return json!({ "error": e }).to_string(),
-    };
-    match crate::prepare::send(&prepared) {
-        Ok(resp) => response_json(&resp).to_string(),
-        Err(e) => json!({ "error": e }).to_string(),
+    let prepared = crate::prepare::prepare(&r, auth.as_ref(), &empty, &serde_json::Map::new(), settings, jar)?;
+    let resp = crate::prepare::send(&prepared)?;
+    let mut v = response_json(&resp);
+    if is_binary(&resp.content_type()) {
+        v["bodyBase64"] = Value::String(base64(&resp.body));
     }
+    Ok((v, resp.body))
 }
 
 fn native_jar(op: &str, args: &str, jar: &Option<CookieJar>) -> String {
@@ -190,6 +192,31 @@ fn native_jar(op: &str, args: &str, jar: &Option<CookieJar>) -> String {
     }
 }
 
+fn too_large(ctx: &rquickjs::Ctx) -> rquickjs::Error {
+    let _ = ctx.catch();
+    rquickjs::Exception::throw_message(ctx, "The response is too large for a script (memory limit of scripts: 256 MB)")
+}
+
+/// pm.response.json(): parsed directly from the received bytes, without a JavaScript string of the text.
+fn body_json<'js>(ctx: &rquickjs::Ctx<'js>, body: &[u8]) -> rquickjs::Result<rquickjs::Value<'js>> {
+    let text = String::from_utf8_lossy(body);
+    let text = text.trim_start_matches('\u{feff}');
+    if text.contains('\0') {
+        return Err(rquickjs::Exception::throw_syntax(ctx, "unexpected character: NUL"));
+    }
+    match ctx.json_parse(text) {
+        Err(rquickjs::Error::Exception) => {
+            let e = ctx.catch();
+            let msg = e.as_exception().and_then(|x| x.message());
+            if msg.as_deref().is_none_or(|m| m.contains("out of memory")) {
+                return Err(too_large(ctx));
+            }
+            Err(ctx.throw(e))
+        }
+        r => r,
+    }
+}
+
 fn js_err(ctx: &rquickjs::Ctx, e: rquickjs::Error) -> String {
     if let rquickjs::Error::Exception = e {
         let v = ctx.catch();
@@ -218,6 +245,21 @@ pub fn has_code(scripts: &[(String, String)]) -> bool {
 struct NativeEnv {
     settings: Settings,
     jar: Option<CookieJar>,
+    /// body of pm.response
+    body: Vec<u8>,
+    /// body of the last pm.sendRequest, until the script has taken it
+    sent: Vec<u8>,
+    /// files that pm.sendRequest was not allowed to read
+    denied: Vec<String>,
+}
+
+fn js_text<'js>(ctx: &rquickjs::Ctx<'js>, b: &[u8]) -> rquickjs::Result<rquickjs::Value<'js>> {
+    rquickjs::String::from_str(ctx.clone(), &String::from_utf8_lossy(b)).map(|s| s.into_value()).map_err(|_| too_large(ctx))
+}
+
+/// Tells the compiler that the result of `f` belongs to the context it gets
+fn native<F: for<'js> Fn(rquickjs::Ctx<'js>) -> rquickjs::Result<rquickjs::Value<'js>>>(f: F) -> F {
+    f
 }
 
 /// A QuickJS runtime + context with the prelude and libraries loaded, reused for
@@ -250,9 +292,10 @@ impl Engine {
         let d2 = deadline.clone();
         rt.set_interrupt_handler(Some(Box::new(move || epoch.elapsed().as_millis() as u64 > d2.load(Ordering::Relaxed))));
         let ctx = Context::full(&rt).map_err(|e| format!("Cannot create JS context: {e}"))?;
-        let env = Rc::new(RefCell::new(NativeEnv { settings: Settings::default(), jar: None }));
+        let env = Rc::new(RefCell::new(NativeEnv { settings: Settings::default(), jar: None, body: vec![], sent: vec![], denied: vec![] }));
         let e2 = env.clone();
         let e3 = env.clone();
+        let (e4, e5, e6, e7) = (env.clone(), env.clone(), env.clone(), env.clone());
         let d3 = deadline.clone();
         let d4 = deadline.clone();
         ctx.with(|ctx| -> Result<(), String> {
@@ -278,7 +321,18 @@ impl Engine {
                     };
                     let left = d4.load(Ordering::Relaxed).saturating_sub(epoch.elapsed().as_millis() as u64).max(1);
                     s.timeout_ms = if s.timeout_ms == 0 { left } else { s.timeout_ms.min(left) };
-                    native_send(&def, &s, j)
+                    match native_send(&def, &s, j) {
+                        Ok((v, body)) => {
+                            e2.borrow_mut().sent = body;
+                            v.to_string()
+                        }
+                        Err(e) => {
+                            if crate::prepare::denied_file(&e).is_some() {
+                                e2.borrow_mut().denied.push(e.clone());
+                            }
+                            json!({ "error": e }).to_string()
+                        }
+                    }
                 })
                 .map_err(m)?,
             )
@@ -292,6 +346,10 @@ impl Engine {
                 .map_err(m)?,
             )
             .map_err(m)?;
+            g.set("__sentBody", Function::new(ctx.clone(), native(move |ctx| js_text(&ctx, &std::mem::take(&mut e4.borrow_mut().sent)))).map_err(m)?).map_err(m)?;
+            g.set("__body", Function::new(ctx.clone(), native(move |ctx| js_text(&ctx, &e5.borrow().body))).map_err(m)?).map_err(m)?;
+            g.set("__bodyBase64", Function::new(ctx.clone(), move || -> String { base64(&e6.borrow().body) }).map_err(m)?).map_err(m)?;
+            g.set("__bodyJson", Function::new(ctx.clone(), native(move |ctx| body_json(&ctx, &e7.borrow().body))).map_err(m)?).map_err(m)?;
             ctx.eval::<(), _>(PRELUDE).map_err(|e| format!("prelude: {}", js_err(&ctx, e)))?;
             ctx.eval::<(), _>(
                 "globalThis.__base = new Set(Object.getOwnPropertyNames(globalThis));\
@@ -324,9 +382,10 @@ impl Engine {
 }
 
 /// Execute scripts and write back variable changes into `vars`.
-pub fn run(run: ScriptRun, vars: &mut VarContext) -> ScriptResult {
+pub fn run(mut run: ScriptRun, vars: &mut VarContext) -> ScriptResult {
     let mut result = ScriptResult::default();
     if !has_code(run.scripts) {
+        result.body = run.body;
         return result;
     }
     ENGINE.with(|cell| {
@@ -336,13 +395,22 @@ pub fn run(run: ScriptRun, vars: &mut VarContext) -> ScriptResult {
                 Ok(e) => *slot = Some(e),
                 Err(e) => {
                     result.errors.push(e);
+                    result.body = std::mem::take(&mut run.body);
                     return;
                 }
             }
         }
         let engine = slot.as_ref().unwrap();
-        let ok = run_in(engine, &run, vars, &mut result);
+        let ok = run_in(engine, &mut run, vars, &mut result);
         engine.deadline.store(u64::MAX, Ordering::Relaxed);
+        {
+            let mut env = engine.env.borrow_mut();
+            result.body = std::mem::take(&mut env.body);
+            env.sent = vec![];
+            for e in env.denied.drain(..) {
+                result.console.push(("error".into(), format!("pm.sendRequest: {e}")));
+            }
+        }
         if !ok {
             // timed out / broken: start fresh next time
             *slot = None;
@@ -351,13 +419,15 @@ pub fn run(run: ScriptRun, vars: &mut VarContext) -> ScriptResult {
     result
 }
 
-fn run_in(engine: &Engine, run: &ScriptRun, vars: &mut VarContext, result: &mut ScriptResult) -> bool {
+fn run_in(engine: &Engine, run: &mut ScriptRun, vars: &mut VarContext, result: &mut ScriptResult) -> bool {
     let timeout_ms = if run.settings.script_timeout_ms == 0 { 600_000 } else { run.settings.script_timeout_ms };
     engine.deadline.store(engine.epoch.elapsed().as_millis() as u64 + timeout_ms, Ordering::Relaxed);
     {
         let mut env = engine.env.borrow_mut();
         env.settings = run.settings.clone();
         env.jar = run.jar.clone();
+        env.body = std::mem::take(&mut run.body);
+        env.denied.clear();
     }
     let ctx_json = json!({
         "vars": vars_json(vars),
@@ -378,7 +448,7 @@ fn run_in(engine: &Engine, run: &ScriptRun, vars: &mut VarContext, result: &mut 
         return false;
     }
     let mut healthy = true;
-    for (name, code) in run.scripts {
+    for (name, code) in run.scripts.iter() {
         if code.trim().is_empty() {
             continue;
         }
@@ -498,7 +568,7 @@ mod tests {
     use super::*;
     fn run_script(code: &str, vars: &mut VarContext) -> ScriptResult {
         let settings = Settings::default();
-        run(ScriptRun { event: "test", scripts: &[("t".into(), code.into())], request: json!({}), response: None, cookies: json!([]), info: json!({}), settings: &settings, jar: Some(crate::http::new_jar()) }, vars)
+        run(ScriptRun { event: "test", scripts: &[("t".into(), code.into())], request: json!({}), response: None, body: vec![], cookies: json!([]), info: json!({}), settings: &settings, jar: Some(crate::http::new_jar()) }, vars)
     }
 
     /// Runaway recursion has to end as a script error; it used to overflow the native stack and kill the process.
@@ -535,7 +605,7 @@ mod tests {
         std::thread::spawn(move || {
             let settings = Settings { script_timeout_ms: 500, proxy_mode: "none".into(), ..Default::default() };
             let code = format!("pm.sendRequest('http://127.0.0.1:{port}/', function () {{}});");
-            let r = run(ScriptRun { event: "test", scripts: &[("t".into(), code)], request: json!({}), response: None, cookies: json!([]), info: json!({}), settings: &settings, jar: None }, &mut VarContext::default());
+            let r = run(ScriptRun { event: "test", scripts: &[("t".into(), code)], request: json!({}), response: None, body: vec![], cookies: json!([]), info: json!({}), settings: &settings, jar: None }, &mut VarContext::default());
             let _ = tx.send(r.errors.len());
         });
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("sendRequest still blocks") > 0);
@@ -592,5 +662,79 @@ mod tests {
         let r = run_script("await new Promise(function (r) { setTimeout(r, '20'); }); pm.test('ok', function () {});", &mut VarContext::default());
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    /// Runs `code` as a test script after a response with this body.
+    fn run_after(body: &[u8], content_type: &str, code: &str) -> ScriptResult {
+        let resp = HttpResponse { status: 200, headers: vec![("Content-Type".into(), content_type.into())], body: body.to_vec(), ..Default::default() };
+        let settings = Settings::default();
+        let r = run(ScriptRun { event: "test", scripts: &[("t".into(), code.into())], request: json!({}), response: Some(response_json(&resp)), body: resp.body, cookies: json!([]), info: json!({}), settings: &settings, jar: None }, &mut VarContext::default());
+        assert_eq!(r.body, body, "the body is handed back");
+        r
+    }
+
+    #[test]
+    fn response_body_in_scripts() {
+        let checks = r#"
+            pm.test('json', function () { pm.expect(pm.response.json().a).to.eql([1, 'ő']); });
+            pm.test('twice', function () { var j = pm.response.json(); j.a = 0; pm.expect(pm.response.json().a.length).to.eql(2); });
+            pm.test('reviver', function () { pm.expect(pm.response.json(function (k, v) { return v === 1 ? 7 : v; }).a[0]).to.eql(7); });
+            pm.test('text', function () { pm.expect(pm.response.text()).to.include('"ő"'); pm.expect(pm.response.text()).to.eql(responseBody); });
+            pm.test('stream', function () { pm.expect(pm.response.stream.toString()).to.eql(pm.response.text()); });
+            pm.test('assertion', function () { pm.response.to.have.jsonBody('a'); pm.response.to.be.json; });
+            pm.test('export', function () { pm.expect(JSON.parse(JSON.stringify(pm.response)).body).to.eql(pm.response.text()); });
+            responseBody = 'mine'; pm.test('assigned', function () { pm.expect(responseBody).to.eql('mine'); });
+        "#;
+        let r = run_after("\u{feff}{\"a\": [1, \"ő\"]}".as_bytes(), "application/json", checks);
+        assert!(r.errors.is_empty() && r.tests.len() == 8 && r.tests.iter().all(|t| t.passed), "{:?} {:?}", r.errors, r.tests);
+        let r = run_after(&[0, 255, 1], "image/png", "pm.test('b', function () { pm.expect(pm.response.stream.toString('base64')).to.eql('AP8B'); });");
+        assert!(r.tests[0].passed, "{:?}", r.tests);
+    }
+
+    #[test]
+    fn invalid_json_names_the_problem() {
+        for (body, want) in [("{bad", "in \"{bad\""), ("", "JSONError"), ("[1,\0]", "JSONError")] {
+            let r = run_after(body.as_bytes(), "application/json", "pm.response.json();");
+            assert!(r.errors.len() == 1 && r.errors[0].contains("JSONError") && r.errors[0].contains(want), "{body:?} {:?}", r.errors);
+        }
+    }
+
+    /// 40 MB: five copies of it did not fit into the memory limit of the engine.
+    #[test]
+    fn large_bodies_can_be_parsed() {
+        let mut body = b"{\"n\": 1, \"list\": [".to_vec();
+        for i in 0..40 {
+            body.extend(format!("{}\"{}\"", if i > 0 { "," } else { "" }, "x".repeat(1_000_000)).bytes());
+        }
+        body.extend(b"]}");
+        let r = run_after(&body, "application/json", "pm.test('n', function () { pm.expect(pm.response.json().list.length).to.eql(40); }); pm.test('t', function () { pm.expect(pm.response.text().length).to.be.above(4e7); });");
+        assert!(r.errors.is_empty() && r.tests.iter().all(|t| t.passed), "{:?} {:?}", r.errors, r.tests);
+    }
+
+    #[test]
+    fn body_beyond_the_memory_limit_is_a_clear_error() {
+        // many small objects: the parsed form is about ten times larger than the text
+        let body = format!("[{}{{}}]", "{\"a\":1,\"b\":[]},".repeat(3_000_000));
+        let r = run_after(body.as_bytes(), "application/json", "pm.response.json();");
+        assert!(r.errors.iter().any(|e| e.contains("too large for a script")), "{:?}", r.errors);
+        // the engine works afterwards
+        assert!(run_after(b"[1]", "", "pm.test('x', function () { pm.expect(pm.response.json()[0]).to.eql(1); });").tests[0].passed);
+    }
+
+    #[test]
+    fn scripts_cannot_send_any_file() {
+        let f = std::env::temp_dir().join(format!("postmini-test-{}", crate::model::new_id()));
+        std::fs::write(&f, "private").unwrap();
+        let port = echo_server();
+        let code = format!("pm.sendRequest({{ url: 'http://127.0.0.1:{port}/', method: 'POST', body: {{ mode: 'file', file: {{ src: {} }} }} }}, function (e, r) {{ console.log(e ? 'denied' : r.text()); }});", json!(f.to_string_lossy()));
+        let text = |settings: Settings| {
+            let r = run(ScriptRun { event: "test", scripts: &[("t".into(), code.clone())], request: json!({}), response: None, body: vec![], cookies: json!([]), info: json!({}), settings: &Settings { proxy_mode: "none".into(), ..settings }, jar: None }, &mut VarContext::default());
+            r.console.into_iter().map(|c| c.1).collect::<Vec<_>>().join("|")
+        };
+        let t = text(Settings::default());
+        // also reported when the script hides it
+        assert!(t.contains("denied") && !t.contains("private") && t.contains("File access not allowed"), "{t}");
+        assert_eq!(text(Settings { working_dir: std::env::temp_dir().to_string_lossy().into_owned(), ..Default::default() }), "private");
+        assert_eq!(text(Settings { read_any_file: true, ..Default::default() }), "private");
     }
 }

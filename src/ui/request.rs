@@ -812,7 +812,7 @@ pub fn body_editor(ui: &mut Ui, body: &mut Option<Body>, bulk: &mut bool, bulk_t
                     changed = true;
                 }
                 if super::files::can_browse() && ui.button("Select File").clicked() {
-                    if let Some(f) = super::files::pick_file(&[]) {
+                    if let Some(f) = super::files::pick_upload() {
                         b.file = Some(serde_json::json!({ "src": f }));
                         changed = true;
                     }

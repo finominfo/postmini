@@ -37,6 +37,8 @@ pub struct Execution {
     pub visualizer: Option<Value>,
     pub method: String,
     pub url: String,
+    /// a file the request wants to send, but may not without the user's consent
+    pub denied_file: Option<String>,
 }
 
 impl Execution {
@@ -152,7 +154,7 @@ pub fn execute_item(item: &Item, loc: &Location, vars: &mut VarContext, settings
         let before = script::request_json(&req, &item.name, item.id());
         let pre_url = vars.resolve(&req.url.raw);
         let r = script::run(
-            ScriptRun { event: "prerequest", scripts: &pre, request: before.clone(), response: None, cookies: cookies_for(&jar, &pre_url), info: info("prerequest"), settings, jar: jar.clone() },
+            ScriptRun { event: "prerequest", scripts: &pre, request: before.clone(), response: None, body: vec![], cookies: cookies_for(&jar, &pre_url), info: info("prerequest"), settings, jar: jar.clone() },
             vars,
         );
         for (l, t) in r.console {
@@ -186,6 +188,7 @@ pub fn execute_item(item: &Item, loc: &Location, vars: &mut VarContext, settings
     let prepared = match prepare::prepare(&req, auth.as_ref(), vars, &beh, settings, jar.clone()) {
         Ok(p) => p,
         Err(e) => {
+            ex.denied_file = prepare::denied_file(&e);
             ex.console.push(ConsoleEntry::new("error", e.clone()));
             ex.error = Some(e);
             return ex;
@@ -193,7 +196,7 @@ pub fn execute_item(item: &Item, loc: &Location, vars: &mut VarContext, settings
     };
     ex.method = prepared.req.method.clone();
     ex.url = prepared.req.url.clone();
-    let resp = match prepare::send(&prepared) {
+    let mut resp = match prepare::send(&prepared) {
         Ok(r) => r,
         Err(e) => {
             ex.console.push(ConsoleEntry::new("error", format!("{} {}\nError: {}", prepared.req.method, prepared.req.url, e)));
@@ -220,7 +223,7 @@ pub fn execute_item(item: &Item, loc: &Location, vars: &mut VarContext, settings
         }
         let ct = resp.content_type();
         if ct.contains("json") || ct.contains("text") || ct.contains("xml") || ct.contains("html") {
-            t.push_str(&format!("Response Body\n  {}", truncate(&resp.text(), 4000)));
+            t.push_str(&format!("Response Body\n  {}", text_start(&resp.body, 4000)));
         }
         ex.console.push(ConsoleEntry::new("net", t));
     }
@@ -238,6 +241,7 @@ pub fn execute_item(item: &Item, loc: &Location, vars: &mut VarContext, settings
                 scripts: &tests,
                 request: script::request_json(&req, &item.name, item.id()),
                 response: Some(script::response_json(&resp)),
+                body: std::mem::take(&mut resp.body),
                 cookies: cookies_for(&jar, &resp.sent.url),
                 info: info("test"),
                 settings,
@@ -245,6 +249,7 @@ pub fn execute_item(item: &Item, loc: &Location, vars: &mut VarContext, settings
             },
             vars,
         );
+        resp.body = r.body;
         for (l, t) in r.console {
             ex.console.push(ConsoleEntry::new(&l, t));
         }
@@ -310,6 +315,17 @@ pub fn truncate(s: &str, n: usize) -> String {
             e -= 1;
         }
         format!("{}… ({} more bytes)", &s[..e], s.len() - e)
+    }
+}
+
+/// Like `truncate`, without converting the rest of a large body to text
+fn text_start(b: &[u8], n: usize) -> String {
+    if b.len() <= n {
+        String::from_utf8_lossy(b).into_owned()
+    } else {
+        // do not cut a character: up to 3 continuation bytes belong to the last one
+        let e = (n - 3..=n).rev().find(|&i| b[i] & 0xc0 != 0x80).unwrap_or(n);
+        format!("{}… ({} more bytes)", String::from_utf8_lossy(&b[..e]), b.len() - e)
     }
 }
 

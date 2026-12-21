@@ -53,6 +53,20 @@ pub fn pick_folder() -> Option<String> {
     None
 }
 
+/// Files chosen for an upload in this session, until the settings remember them
+static CHOSEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Like `pick_file`, for a file that a request sends. Choosing it here is the user's consent to read it.
+pub fn pick_upload() -> Option<String> {
+    let f = pick_file(&[])?;
+    CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).push(f.clone());
+    Some(f)
+}
+
+pub fn take_chosen() -> Vec<String> {
+    std::mem::take(&mut *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub fn open_folder(path: &std::path::Path) {
     #[cfg(windows)]
     {

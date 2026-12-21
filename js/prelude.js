@@ -1,5 +1,5 @@
 // postmini sandbox prelude: implements the Postman `pm` API on top of QuickJS.
-// Native helpers provided by Rust: __dyn(name), __send(json), __jar(op, json), __lib(name), __sleep(ms)
+// Native helpers provided by Rust: __dyn(name), __send(json), __sentBody(), __body(), __bodyJson(), __bodyBase64(), __jar(op, json), __lib(name), __sleep(ms)
 globalThis.__setup = function (G) {
   'use strict';
   var CTX = G.__ctx;
@@ -370,21 +370,29 @@ globalThis.__setup = function (G) {
     this.headers = mkHeaders(def.header);
     this.responseTime = def.responseTime;
     this.responseSize = def.responseSize;
-    this._body = def.body || '';
+    // the body of pm.response becomes a string only when a script asks for it
+    this._native = !!def.native;
+    if (!def.native) this._body = def.body || '';
     this.cookies = new PList((def.cookies || []).map(function (c) { return { key: c.name, name: c.name, value: c.value, domain: c.domain, path: c.path, expires: c.expires, httpOnly: c.httpOnly, secure: c.secure }; }), { ci: false });
     var self = this;
-    this.stream = { toString: function (enc) { return enc === 'base64' ? (def.bodyBase64 || G.btoa(utf8encode(self._body))) : self._body; }, length: def.responseSize };
+    this.stream = { toString: function (enc) { return enc === 'base64' ? (def.bodyBase64 || (def.native ? __bodyBase64() : G.btoa(utf8encode(self._body)))) : self.text(); }, length: def.responseSize };
   }
-  Response.prototype.text = function () { return this._body; };
+  Response.prototype.text = function () { if (this._body === undefined) this._body = __body(); return this._body; };
   Response.prototype.json = function (reviver) {
-    var t = this._body.replace(/^﻿/, '');
-    try { return JSON.parse(t, reviver); } catch (e) { var err = new SyntaxError('JSONError: ' + e.message + (t.length < 100 ? ' in "' + t + '"' : '')); err.name = 'JSONError'; throw err; }
+    try {
+      if (this._native && !reviver) return __bodyJson();
+      return JSON.parse(this.text().replace(/^\uFEFF/, ''), reviver);
+    } catch (e) {
+      var err = new SyntaxError('JSONError: ' + e.message + (this.responseSize < 100 ? ' in "' + this.text() + '"' : ''));
+      err.name = 'JSONError';
+      throw err;
+    }
   };
   Response.prototype.reason = function () { return this.status; };
   Response.prototype.size = function () { var h = this.headers.toString().length; return { body: this.responseSize, header: h, total: this.responseSize + h }; };
   Response.prototype.dataURI = function () { var ct = this.headers.get('content-type') || 'text/plain'; return 'data:' + ct + ';base64,' + this.stream.toString('base64'); };
   Response.prototype.contentInfo = function () { var ct = this.headers.get('content-type') || ''; return { contentType: ct, mimeType: ct.split('/')[0], mimeFormat: (ct.split('/')[1] || '').split(';')[0], charset: (/charset=([^;]+)/.exec(ct) || [])[1] || 'utf8' }; };
-  Response.prototype.toJSON = function () { return { code: this.code, status: this.status, header: this.headers.toJSON(), responseTime: this.responseTime, body: this._body }; };
+  Response.prototype.toJSON = function () { return { code: this.code, status: this.status, header: this.headers.toJSON(), responseTime: this.responseTime, body: this.text() }; };
 
   // ------------------------------------------------------------ chai + postman assertions (subset of chai-postman)
   var chaiLib = G.__chaiLib;
@@ -555,6 +563,7 @@ globalThis.__setup = function (G) {
     if (req && typeof req === 'object' && !(req instanceof Request) && req.body && req.body.raw !== undefined && typeof req.body.raw !== 'string') req = Object.assign({}, req, { body: Object.assign({}, req.body, { raw: JSON.stringify(req.body.raw) }) });
     var def = variables.replaceIn(exportRequest(req instanceof Request ? req : new Request(req)));
     var r = JSON.parse(__send(JSON.stringify(def)));
+    if (!r.error) r.body = __sentBody();
     var err = r.error ? new Error(r.error) : null;
     var res = err ? undefined : toResponse(r);
     if (typeof cb === 'function') {
@@ -605,6 +614,7 @@ globalThis.__setup = function (G) {
 
   // ------------------------------------------------------------ pm
   var request = new Request(CTX.request);
+  if (CTX.response) CTX.response.native = true;
   var response = CTX.response ? toResponse(CTX.response) : undefined;
   var reqCookies = new PList((CTX.cookies || []).map(function (c) { return { key: c.name, name: c.name, value: c.value, domain: c.domain, path: c.path }; }), { ci: false });
 
@@ -656,7 +666,7 @@ globalThis.__setup = function (G) {
   G.iteration = CTX.info.iteration;
   G.request = { url: request.url.toString(), method: request.method, headers: request.getHeaders(), data: request.body && request.body.mode === 'raw' ? request.body.raw : (request.body && request.body.mode === 'urlencoded' ? request.body.urlencoded.toObject() : {}), name: CTX.info.requestName, id: CTX.info.requestId };
   if (response) {
-    G.responseBody = response.text();
+    Object.defineProperty(G, 'responseBody', { configurable: true, enumerable: true, get: function () { return response.text(); }, set: function (v) { Object.defineProperty(G, 'responseBody', { value: v, writable: true, configurable: true, enumerable: true }); } });
     G.responseCode = { code: response.code, name: response.status, detail: response.status };
     G.responseTime = response.responseTime;
     G.responseHeaders = response.headers.toObject();

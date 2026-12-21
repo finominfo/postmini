@@ -566,6 +566,14 @@ impl App {
         self.store.save_settings(&self.settings);
     }
 
+    /// Requests may read this file from now on.
+    pub fn allow_file(&mut self, path: String) {
+        if !self.settings.allowed_files.contains(&path) {
+            self.settings.allowed_files.push(path);
+            self.state_changed = true;
+        }
+    }
+
     // ------------------------------------------------------------ send
     pub fn send(&mut self, tab_id: u64, ctx: &egui::Context) {
         let Some(i) = self.tab_index(tab_id) else { return };
@@ -707,7 +715,9 @@ impl App {
         for c in &res.exec.console {
             self.log(c.clone());
         }
-        if let Some(e) = &res.exec.error {
+        if let (Some(path), TabKind::Request(_), None) = (&res.exec.denied_file, &self.tabs[i].kind, &self.dialog) {
+            self.dialog = Some(dialogs::Dialog::AllowFile { tab: self.tabs[i].id, path: path.clone() });
+        } else if let Some(e) = &res.exec.error {
             self.toasts.push((crate::runner::truncate(e, 200), Instant::now(), true));
         }
         // write variable changes back
@@ -1781,6 +1791,7 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
+        files::take_chosen().into_iter().for_each(|f| self.allow_file(f));
         for a in actions {
             self.handle(a, &ctx);
         }

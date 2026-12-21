@@ -17,6 +17,8 @@ pub enum Dialog {
     ConfirmDeleteEnv { id: String, name: String },
     /// `rest`: further tabs to close after this one
     ConfirmClose { tab: u64, name: String, rest: Vec<u64> },
+    /// the request of `tab` wants to send this file
+    AllowFile { tab: u64, path: String },
     Mock { coll_id: String, port: String, delay: String },
     Text { title: String, text: String },
     Export { name: String, data: Vec<u8>, path: String, msg: String },
@@ -452,6 +454,23 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                 app.store.save_jar(&app.jar);
             }
         }
+        Dialog::AllowFile { tab, path } => {
+            modal(ctx, "Allow access to a file?", 480.0, &mut open, |ui| {
+                ui.label("This request reads a file outside the working directory and sends its content:");
+                ui.label(RichText::new(path.as_str()).monospace().strong());
+                ui.label(RichText::new("Allow it only if you know why the request needs this file. The answer is remembered for this file; Settings → General lists the working directory and the allowed files.").small().weak());
+                ui.horizontal(|ui| {
+                    if ui.button("Allow and send").clicked() {
+                        app.allow_file(path.clone());
+                        actions.push(Action::Send(*tab));
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        }
         Dialog::Mock { coll_id, port, delay } => {
             modal(ctx, "Start mock server", 380.0, &mut open, |ui| {
                 let n: usize = app.coll(coll_id).map(|c| c.requests().iter().map(|(_, i)| i.response.len()).sum()).unwrap_or(0);
@@ -590,6 +609,17 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                                     }
                                 }
                             });
+                            ui.end_row();
+                            ui.label("Files that requests may send from elsewhere");
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} allowed", s.allowed_files.len())).on_hover_text(s.allowed_files.join("\n"));
+                                if !s.allowed_files.is_empty() && ui.small_button("Forget").clicked() {
+                                    s.allowed_files.clear();
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Let requests and scripts read any file (unsafe)");
+                            ui.checkbox(&mut s.read_any_file, "").on_hover_text("A collection from somebody else could then send any file of yours to its server");
                             ui.end_row();
                         });
                     }
