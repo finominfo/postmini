@@ -1602,11 +1602,12 @@ impl App {
             if i.consume_shortcut(&sc(Key::C, Modifiers::COMMAND | Modifiers::ALT)) {
                 self.show_console = !self.show_console;
             }
-            if i.consume_shortcut(&sc(Key::Tab, Modifiers::COMMAND)) && !self.tabs.is_empty() {
-                self.active = (self.active + 1) % self.tabs.len();
-            }
+            // the more specific one first: Ctrl+Tab also matches with Shift pressed
             if i.consume_shortcut(&sc(Key::Tab, Modifiers::COMMAND | Modifiers::SHIFT)) && !self.tabs.is_empty() {
                 self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            }
+            if i.consume_shortcut(&sc(Key::Tab, Modifiers::COMMAND)) && !self.tabs.is_empty() {
+                self.active = (self.active + 1) % self.tabs.len();
             }
             if i.consume_shortcut(&sc(Key::Plus, Modifiers::COMMAND)) || i.consume_shortcut(&sc(Key::Equals, Modifiers::COMMAND)) {
                 self.settings.zoom = (self.settings.zoom + 0.1).min(3.0);
@@ -2008,5 +2009,18 @@ mod tests {
         app.handle(Action::DeleteExample(id, 0), &ctx);
         app.save_tab(id);
         assert_eq!(count(&app), (false, 0));
+    }
+
+    #[test]
+    fn ctrl_shift_tab_goes_back() {
+        let (mut app, ctx) = test_app();
+        for _ in 0..2 {
+            app.new_request_tab(Item::new_request("x", Request::default()), None);
+        }
+        app.active = 0;
+        let modifiers = egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() };
+        let input = egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers }], ..Default::default() };
+        ctx.run_ui(input, |ui| app.ui_inner(ui)).textures_delta.clear();
+        assert_eq!(app.active, 2);
     }
 }
