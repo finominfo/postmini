@@ -70,7 +70,10 @@ pub fn connect(url: &str, headers: Vec<(String, String)>, settings: &Settings, r
         };
         let hs: Vec<(String, String)> = resp.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
         send(WsEvent::Connected(hs));
-        sock.get_ref().set_timeout(Some(Duration::from_millis(40)));
+        // the short timeout is only for polling; a slow peer must be able to take a large message
+        let tcp = sock.get_ref().tcp();
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(40)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
         loop {
             match crx.try_recv() {
                 Ok(WsCmd::Text(t)) => {
@@ -140,5 +143,41 @@ mod tests {
         }
         assert!(sent);
         assert_eq!(got, vec!["echo:hello".to_string()]);
+    }
+
+    use super::*;
+    fn settings() -> Settings {
+        Settings { proxy_mode: "none".into(), ..Default::default() }
+    }
+    fn wait(c: &WsConn, secs: u64, mut f: impl FnMut(&WsEvent) -> bool) -> bool {
+        let t = std::time::Instant::now();
+        while t.elapsed().as_secs() < secs {
+            if let Ok(e) = c.rx.recv_timeout(Duration::from_millis(100)) {
+                if f(&e) {
+                    return true;
+                }
+                if matches!(e, WsEvent::Error(_) | WsEvent::Closed(_)) {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+    /// A peer that reads slowly must not be treated as a broken connection.
+    #[test]
+    fn large_message_to_a_slow_reader() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let s = l.accept().unwrap().0;
+            let mut ws = tungstenite::accept(s).unwrap();
+            std::thread::sleep(Duration::from_millis(700));
+            let _ = tx.send(ws.read().map(|m| m.len()).unwrap_or(0));
+        });
+        let c = connect(&format!("ws://127.0.0.1:{port}"), vec![], &settings(), || {});
+        assert!(wait(&c, 5, |e| matches!(e, WsEvent::Connected(_))));
+        c.tx.send(WsCmd::Text("x".repeat(12_000_000))).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), 12_000_000);
     }
 }
