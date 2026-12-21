@@ -268,6 +268,8 @@ pub struct App {
     pub dirty_globals: bool,
     pub dirty_history: bool,
     pub last_save: Instant,
+    pub last_state_save: Instant,
+    pub state_changed: bool,
     pub quicklook: bool,
     pub applied_style: Option<(bool, f32, f32)>,
 }
@@ -330,6 +332,7 @@ fn icon() -> egui::IconData {
 /// Longest text kept per console entry, and for all of them together
 const CONSOLE_ENTRY: usize = 100_000;
 const CONSOLE_BYTES: usize = 8_000_000;
+const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 /// Pause after a failed save before it is tried again
 const SAVE_RETRY: Duration = Duration::from_secs(10);
 
@@ -367,6 +370,8 @@ impl App {
             dirty_globals: false,
             dirty_history: false,
             last_save: Instant::now(),
+            last_state_save: Instant::now(),
+            state_changed: false,
             quicklook: false,
             applied_style: None,
             store,
@@ -524,6 +529,8 @@ impl App {
     }
 
     fn save_state(&mut self) {
+        self.last_state_save = Instant::now();
+        self.state_changed = false;
         self.save_all(true);
         let st = State { active_env: self.active_env.clone(), open_tabs: vec![], expanded: self.expanded.iter().cloned().collect() };
         let _ = self.store.save("state.json", &st);
@@ -1612,14 +1619,6 @@ impl eframe::App for App {
         }
         self.save_state();
     }
-
-    fn auto_save_interval(&self) -> Duration {
-        Duration::from_secs(60)
-    }
-
-    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        self.save_state();
-    }
 }
 
 impl App {
@@ -1628,6 +1627,9 @@ impl App {
         self.apply_style(&ctx);
         self.poll();
         let mut actions: Vec<Action> = Vec::new();
+        if ctx.input(|i| i.events.iter().any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::MouseMoved(_)))) {
+            self.state_changed = true;
+        }
         self.shortcuts(&ctx, &mut actions);
 
         egui::Panel::top("top").show(ui, |ui| {
@@ -1709,6 +1711,13 @@ impl App {
         if !self.dirty_colls.is_empty() || !self.dirty_envs.is_empty() || self.dirty_globals || self.dirty_history {
             self.save_all(false);
             ctx.request_repaint_after(Duration::from_millis(900));
+        }
+        // open tabs, cookies and settings: also while running, not only on a clean exit
+        if self.state_changed {
+            match STATE_SAVE_INTERVAL.checked_sub(self.last_state_save.elapsed()) {
+                Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+                _ => self.save_state(),
+            }
         }
     }
 
@@ -1876,5 +1885,20 @@ mod tests {
         }
         frame(&mut app, &ctx, 1280.0, 800.0);
         assert!(matches!(&app.tabs[0].kind, TabKind::Request(r) if r.inflight.is_none() && r.oauth_busy.is_none()));
+    }
+
+    /// eframe calls `App::save` only with its `persistence` feature, which is not enabled.
+    #[test]
+    fn state_is_saved_while_running() {
+        let (mut app, ctx) = test_app();
+        app.new_request_tab(Item::new_request("unsaved work", Request::default()), None);
+        app.last_state_save = Instant::now().checked_sub(STATE_SAVE_INTERVAL).unwrap();
+        let saved = |app: &App| app.store.load::<SavedTabs>("tabs.json").tabs.iter().any(|t| t.item.name == "unsaved work");
+        // nothing happens without input: an idle window does not write
+        frame(&mut app, &ctx, 1280.0, 800.0);
+        assert!(!saved(&app));
+        let input = egui::RawInput { events: vec![egui::Event::Text("a".into())], ..Default::default() };
+        ctx.run_ui(input, |ui| app.ui_inner(ui)).textures_delta.clear();
+        assert!(saved(&app));
     }
 }
