@@ -516,7 +516,8 @@ fn schema_value<'a>(root: &'a Value, s: &'a Value, depth: usize, refs: &mut Vec<
             return schema_sample(root, first, depth + 1, refs, left);
         }
     }
-    let ty = s.get("type").and_then(|t| t.as_str()).unwrap_or(if s.get("properties").is_some() { "object" } else { "string" });
+    // OpenAPI 3.1 allows a list of types, e.g. ["integer", "null"]
+    let ty = s.get("type").and_then(|t| t.as_str().or_else(|| t.as_array()?.iter().filter_map(|t| t.as_str()).find(|t| *t != "null"))).unwrap_or(if s.get("properties").is_some() { "object" } else { "string" });
     match ty {
         "object" => {
             let mut m = Map::new();
@@ -605,8 +606,14 @@ pub fn import_openapi(root: &Value) -> Result<Collection, String> {
             let mut req = Request { method: method.clone(), ..Default::default() };
             let mut query = vec![];
             let mut pathvars = vec![];
-            let mut params: Vec<Value> = common.clone();
-            params.extend(op.get("parameters").and_then(|p| p.as_array()).cloned().unwrap_or_default());
+            let own: Vec<Value> = op.get("parameters").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+            // parameters of the operation replace those of the path with the same name and place
+            let key = |p: &Value| {
+                let p = resolve_ref(root, p);
+                (p.get("name").cloned(), p.get("in").cloned())
+            };
+            let mut params: Vec<Value> = common.iter().filter(|c| !own.iter().any(|o| key(o) == key(c))).cloned().collect();
+            params.extend(own);
             let mut body_param: Option<Value> = None;
             let mut form_params: Vec<KV> = vec![];
             for p in &params {
@@ -842,6 +849,14 @@ mod tests {
         let all: Map<String, Value> = (0..20).map(|i| (i.to_string(), json!({ "properties": props }))).collect();
         let v = sample_from_schema(&json!({ "s": all }), &json!({"$ref": "#/s/0"}), 0);
         assert!(v.to_string().len() < 2_000_000);
+    }
+
+    #[test]
+    fn operation_parameters_override_path_parameters() {
+        let doc = json!({"openapi": "3.1.0", "info": {"title": "t"}, "paths": {"/a": {"parameters": [{"name": "l", "in": "query", "required": true, "schema": {"type": "integer", "default": 1}}],
+            "get": {"parameters": [{"name": "l", "in": "query", "required": true, "schema": {"type": ["integer", "null"]}}]}}}});
+        let c = import_openapi(&doc).unwrap();
+        assert_eq!(c.item[0].request.as_ref().unwrap().url.raw, "{{baseUrl}}/a?l=0");
     }
 }
 
