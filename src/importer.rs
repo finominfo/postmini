@@ -11,7 +11,8 @@ fn tokenize(cmd: &str) -> Vec<String> {
     let windows = cmd.contains("^\"") || cmd.contains("^\n") || cmd.contains("^\r\n");
     let mut s = cmd.replace("\r\n", "\n");
     if windows {
-        s = s.replace("^\n", " ").replace("^^", "\u{1}").replace("^\"", "\u{2}").replace('^', "").replace('\u{1}', "^");
+        // ^ and two line breaks are a line break inside a quoted value, with one it is a continuation
+        s = s.replace("^\n\n", "\n").replace("^\n", " ").replace("^^", "\u{1}").replace("^\"", "\u{2}").replace('^', "").replace('\u{1}', "^");
     }
     s = s.replace("\\\n", " ");
     let mut out = Vec::new();
@@ -27,9 +28,16 @@ fn tokenize(cmd: &str) -> Vec<String> {
                 has = true;
                 i += 1;
                 while i < chars.len() && chars[i] != '\u{2}' {
-                    if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '\u{2}' {
-                        cur.push('"');
-                        i += 2;
+                    if chars[i] == '\\' {
+                        // backslashes are special only in front of a quote: 2n of them are n, one more escapes the quote
+                        let n = chars[i..].iter().take_while(|c| **c == '\\').count();
+                        i += n;
+                        let quote = chars.get(i) == Some(&'\u{2}');
+                        cur.extend(std::iter::repeat_n('\\', if quote { n / 2 } else { n }));
+                        if quote && n % 2 == 1 {
+                            cur.push('"');
+                            i += 1;
+                        }
                         continue;
                     }
                     cur.push(chars[i]);

@@ -82,9 +82,20 @@ fn has_body(b: &CodeBody) -> bool {
 fn win_cmd(s: &str) -> String {
     // Windows cmd quoting compatible with "Copy as cURL (cmd)"
     let mut o = String::from("^\"");
+    // backslashes in front of a quote (also the closing one) have to be doubled
+    let mut backslashes = 0;
     for c in s.chars() {
+        if c == '\\' {
+            backslashes += 1;
+            o.push(c);
+            continue;
+        }
+        let before = std::mem::take(&mut backslashes);
         match c {
-            '"' => o.push_str("\\^\""),
+            '"' => {
+                o.extend(std::iter::repeat_n('\\', before));
+                o.push_str("\\^\"")
+            }
             '%' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '!' => {
                 o.push('^');
                 o.push(c)
@@ -93,6 +104,7 @@ fn win_cmd(s: &str) -> String {
             c => o.push(c),
         }
     }
+    o.extend(std::iter::repeat_n('\\', backslashes));
     o.push_str("^\"");
     o
 }
@@ -666,5 +678,13 @@ mod tests {
         let b = reimport("cURL", CodeBody::Multipart(vec![("k".into(), "say \"hi\" \\ x".into(), false), ("f".into(), "/tmp/a b.txt".into(), true)]));
         assert_eq!(b.formdata[0].value, "say \"hi\" \\ x");
         assert_eq!(b.formdata[1].src_path(), "/tmp/a b.txt");
+    }
+
+    #[test]
+    fn windows_curl_round_trip() {
+        for s in ["{\"a\":\"say \\\"hi\\\"\",\"p\":\"C:\\\\x\\\\\"}", "a\\", "100% & <x> ^ |", "a\nb\n\nc"] {
+            let b = reimport("cURL (Windows cmd)", CodeBody::Raw(s.into()));
+            assert_eq!(b.raw.as_deref(), Some(s));
+        }
     }
 }
