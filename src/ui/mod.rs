@@ -85,11 +85,11 @@ impl Drop for PreviewImage {
 }
 
 /// Stops the background work of a request when it is cancelled or its tab is closed.
-pub struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct CancelOnDrop(std::sync::Arc<crate::http::Cancel>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.cancel();
     }
 }
 
@@ -599,12 +599,12 @@ impl App {
         let env_id = self.active_env.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx2 = ctx.clone();
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = std::sync::Arc::new(crate::http::Cancel::default());
         let flag = cancel.clone();
         std::thread::Builder::new()
             .name("send".into())
             .spawn(move || {
-                crate::http::set_cancel_flag(Some(flag));
+                crate::http::set_cancel(Some(flag));
                 let mut v = vars.clone();
                 let loc = crate::runner::Location { collection: coll.as_ref(), path };
                 let exec = crate::runner::execute_item(&item, &loc, &mut v, &settings, Some(jar), &crate::runner::IterInfo { iteration: 0, count: 1 });
@@ -1181,7 +1181,7 @@ impl App {
             }
         }
         if let TabKind::Runner(r) = &self.tabs[i].kind {
-            r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            r.cancel.cancel();
         }
         self.tabs.remove(i);
         if self.active >= self.tabs.len() {

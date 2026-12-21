@@ -1,6 +1,5 @@
 //! newman-compatible command line runner: `postmini run <collection> [options]`
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::model::{parse_collection, Environment};
@@ -223,7 +222,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
     let mut final_vars = None;
     let total_iter = if iterations == 0 { opts.data.len().max(1) } else { iterations };
-    let summary = runner::run_collection(&coll, vars, &opts, &settings, jar, Arc::new(AtomicBool::new(false)), |ev| match ev {
+    let summary = runner::run_collection(&coll, vars, &opts, &settings, jar, Arc::new(crate::http::Cancel::default()), |ev| match ev {
         RunEvent::IterationStart(i) => {
             if !silent && total_iter > 1 {
                 println!("\nIteration {}/{}", i + 1, total_iter);

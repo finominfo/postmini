@@ -87,6 +87,8 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// names of the headers that carry credentials (set by the Authorization settings)
+    pub secret_headers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -441,19 +443,76 @@ impl Write for Stream {
     }
 }
 
-thread_local! {
-    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+/// Stops the requests of another thread. The thread usually waits in a blocking read, so its
+/// connection is shut down: that ends the read at once, also when no timeout is set.
+#[derive(Default)]
+pub struct Cancel {
+    flag: AtomicBool,
+    conn: Mutex<Option<TcpStream>>,
 }
 
-/// Requests made on this thread (also those of scripts) end with an error soon after `flag` is set.
-pub fn set_cancel_flag(flag: Option<Arc<AtomicBool>>) {
-    CANCEL.with(|c| *c.borrow_mut() = flag);
+impl Cancel {
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        if let Some(s) = self.lock().take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<TcpStream>> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn watch(&self, s: &TcpStream) {
+        let mut conn = self.lock();
+        *conn = s.try_clone().ok();
+        // cancelled before the connection was known here
+        if self.is_cancelled() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+thread_local! {
+    static CANCEL: std::cell::RefCell<Option<Arc<Cancel>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Requests made on this thread (also those of scripts) end with an error when `c` is cancelled.
+pub fn set_cancel(c: Option<Arc<Cancel>>) {
+    CANCEL.with(|x| *x.borrow_mut() = c);
+}
+
+fn current_cancel() -> Option<Arc<Cancel>> {
+    CANCEL.with(|c| c.borrow().clone())
+}
+
+fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|c| c.is_cancelled()))
+}
+
+/// Lets Cancel reach the connection while the value is alive.
+struct Watched(Option<Arc<Cancel>>);
+
+impl Watched {
+    fn new() -> Self {
+        Watched(current_cancel())
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        // the connection may go back to the pool: a later Cancel must not close it
+        if let Some(c) = &self.0 {
+            c.lock().take();
+        }
+    }
 }
 
 struct Deadline(Option<Instant>);
 impl Deadline {
     fn remaining(&self) -> Result<Option<Duration>, String> {
-        if CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed))) {
+        if cancelled() {
             return Err("Request cancelled".into());
         }
         match self.0 {
@@ -549,7 +608,8 @@ fn tcp_connect(addrs: &[SocketAddr], deadline: &Deadline) -> Result<TcpStream, S
         let _ = s.set_nodelay(true);
         s
     };
-    if let [only] = addrs {
+    // connect_timeout cannot be interrupted, so a request that can be cancelled waits for a thread instead
+    if let ([only], None) = (addrs, current_cancel()) {
         return TcpStream::connect_timeout(only, timeout(deadline)?).map(ready).map_err(|e| connect_err(&e, only));
     }
     let (tx, rx) = mpsc::channel::<(SocketAddr, io::Result<TcpStream>)>();
@@ -577,7 +637,8 @@ fn tcp_connect(addrs: &[SocketAddr], deadline: &Deadline) -> Result<TcpStream, S
                 }
             }
             None if pending == 0 => return Err(last),
-            None => timeout(deadline)?,
+            // in short steps, so that Cancel works meanwhile
+            None => timeout(deadline)?.min(Duration::from_millis(100)),
         };
         match rx.recv_timeout(wait) {
             Ok((_, Ok(s))) => return Ok(ready(s)),
@@ -750,6 +811,9 @@ fn connect_dl(u: &ParsedUrl, opts: &HttpOptions, deadline: &Deadline, alpn_http1
     let dns_ms = ms(t0.elapsed());
     let t1 = Instant::now();
     let mut tcp = tcp_connect(&addrs, deadline)?;
+    if let Some(c) = current_cancel() {
+        c.watch(&tcp);
+    }
     let t = deadline.remaining()?.or(Some(Duration::from_secs(120)));
     let _ = tcp.set_read_timeout(t);
     let _ = tcp.set_write_timeout(t);
@@ -858,11 +922,12 @@ fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str,
             }
             left -= n;
             out.wire += n;
-            // once over the limit keep draining but store nothing more, so the kept part has no holes
-            if out.truncated || out.data.len() + n > limit {
+            let room = limit - out.data.len();
+            out.data.extend_from_slice(&buf[..n.min(room)]);
+            if n > room {
+                // the rest is not read: it may never end
                 out.truncated = true;
-            } else {
-                out.data.extend_from_slice(&buf[..n]);
+                return Ok(true);
             }
         }
         Ok(true)
@@ -893,6 +958,9 @@ fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str,
             // the chunk is streamed through `buf`: its announced size is never allocated up front
             if !copy(rd, &mut out, Some(size), false)? {
                 out.cut_off = true;
+                break;
+            }
+            if out.truncated {
                 break;
             }
             let mut crlf = [0u8; 2];
@@ -1106,7 +1174,11 @@ fn exchange(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline) -> Resul
     }
     let start = Instant::now();
     let key = pool_key(&u, opts);
+    let watched = Watched::new();
     while let Some(conn) = pool_take(&key) {
+        if let Some(c) = &watched.0 {
+            c.watch(conn.stream.tcp());
+        }
         match exchange_on(req, opts, deadline, &u, conn, &key, start) {
             Ok(r) => return Ok(r),
             Err(ExchangeError::Stale) => continue,
@@ -1247,6 +1319,13 @@ fn exchange_on(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline, u: &P
     })
 }
 
+/// May credentials follow a redirect? Only to the same scheme, host and port, or when the server
+/// upgrades from http to https on the standard ports.
+fn same_service(a: &url::Url, b: &url::Url) -> bool {
+    let upgrade = a.scheme() == "http" && b.scheme() == "https" && a.port().is_none() && b.port().is_none();
+    a.host_str() == b.host_str() && (upgrade || (a.scheme() == b.scheme() && a.port_or_known_default() == b.port_or_known_default()))
+}
+
 /// Execute request following redirects according to options.
 pub fn execute(req: &HttpRequest, opts: &HttpOptions) -> Result<HttpResponse, String> {
     let deadline = Deadline(if opts.timeout_ms > 0 { Some(Instant::now() + Duration::from_millis(opts.timeout_ms)) } else { None });
@@ -1255,7 +1334,12 @@ pub fn execute(req: &HttpRequest, opts: &HttpOptions) -> Result<HttpResponse, St
     let mut hops: Vec<(u16, String)> = vec![];
     let mut total_timings = Timings::default();
     loop {
-        let mut resp = exchange(&cur, opts, &deadline)?;
+        let resp = exchange(&cur, opts, &deadline);
+        // Cancel ends a read as if the server had closed the connection
+        if cancelled() {
+            return Err("Request cancelled".into());
+        }
+        let mut resp = resp?;
         total_timings.dns_ms += resp.timings.dns_ms;
         total_timings.tcp_ms += resp.timings.tcp_ms;
         total_timings.tls_ms += resp.timings.tls_ms;
@@ -1266,7 +1350,6 @@ pub fn execute(req: &HttpRequest, opts: &HttpOptions) -> Result<HttpResponse, St
             let base = url::Url::parse(&resp.sent.url).map_err(|e| e.to_string())?;
             let next = base.join(&loc).map_err(|e| format!("Invalid redirect location {loc}: {e}"))?;
             hops.push((resp.status, resp.sent.url.clone()));
-            let old_host = base.host_str().unwrap_or("").to_string();
             let mut nreq = cur.clone();
             nreq.url = next.to_string();
             if matches!(resp.status, 301 | 302 | 303) && !opts.follow_original_method && !(resp.status != 303 && cur.method == "HEAD") {
@@ -1276,8 +1359,8 @@ pub fn execute(req: &HttpRequest, opts: &HttpOptions) -> Result<HttpResponse, St
                     nreq.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length"));
                 }
             }
-            if next.host_str().unwrap_or("") != old_host && !opts.follow_auth_header {
-                nreq.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            if !same_service(&base, &next) && !opts.follow_auth_header {
+                nreq.headers.retain(|(k, _)| !["authorization", "cookie"].contains(&k.to_ascii_lowercase().as_str()) && !cur.secret_headers.iter().any(|s| s.eq_ignore_ascii_case(k)));
             }
             nreq.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("host"));
             nreq.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("referer"));
@@ -1486,7 +1569,7 @@ mod tests {
     }
 
     fn get(url: String) -> HttpResponse {
-        execute(&HttpRequest { method: "GET".into(), url, headers: vec![], body: vec![] }, &HttpOptions::default()).unwrap()
+        execute(&HttpRequest { method: "GET".into(), url, headers: vec![], body: vec![], ..Default::default() }, &HttpOptions::default()).unwrap()
     }
 
     #[test]
@@ -1555,7 +1638,7 @@ mod tests {
         // every connection answers one request and then silently drops the next one
         let (port, conns) = serve("127.0.0.1:0", |n, _| if n == 0 { Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()) } else { None });
         for _ in 0..3 {
-            let r = execute(&HttpRequest { method: "POST".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: b"x".to_vec() }, &HttpOptions::default()).unwrap();
+            let r = execute(&HttpRequest { method: "POST".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: b"x".to_vec(), ..Default::default() }, &HttpOptions::default()).unwrap();
             assert_eq!(r.text(), "ok");
         }
         assert!(conns.load(Ordering::SeqCst) >= 2);
@@ -1564,7 +1647,7 @@ mod tests {
     #[test]
     fn huge_chunk_size_does_not_allocate() {
         let (port, _) = serve("127.0.0.1:0", |_, _| Some(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nfffffffffff\r\nabc".to_vec()));
-        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions::default());
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![], ..Default::default() }, &HttpOptions::default());
         // would abort the process when the announced chunk size is allocated up front
         assert!(r.err().expect("accepted").contains("3 bytes received"));
     }
@@ -1572,9 +1655,9 @@ mod tests {
     #[test]
     fn response_limit_keeps_a_contiguous_prefix() {
         let (port, _) = serve("127.0.0.1:0", |_, _| Some(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\naaaa\r\n4\r\nbbbb\r\n1\r\nc\r\n0\r\n\r\n".to_vec()));
-        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions { max_response_bytes: 6, ..Default::default() }).unwrap();
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![], ..Default::default() }, &HttpOptions { max_response_bytes: 6, ..Default::default() }).unwrap();
         assert!(r.truncated);
-        assert_eq!(r.text(), "aaaa");
+        assert_eq!(r.text(), "aaaabb");
     }
 
     #[test]
@@ -1597,7 +1680,7 @@ mod tests {
             let n = head.lines().filter(|l| l.to_lowercase().starts_with("x-evil")).count();
             Some(format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}").into_bytes())
         });
-        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![("X-A".into(), "1\r\nX-Evil: 1".into())], body: vec![] }, &HttpOptions::default()).unwrap();
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![("X-A".into(), "1\r\nX-Evil: 1".into())], body: vec![], ..Default::default() }, &HttpOptions::default()).unwrap();
         assert_eq!(r.text(), "0");
     }
     #[test]
@@ -1625,7 +1708,7 @@ mod tests {
             r.extend(&gz);
             Some(r)
         });
-        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions { max_response_bytes: 1_000_000, ..Default::default() }).unwrap();
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![], ..Default::default() }, &HttpOptions { max_response_bytes: 1_000_000, ..Default::default() }).unwrap();
         assert!(r.truncated);
         assert_eq!(r.body.len(), 1_000_000);
         assert!(r.body.iter().all(|b| *b == b'a'));
@@ -1654,7 +1737,7 @@ mod tests {
     fn endless_header_line_is_rejected() {
         let port = endless(b"HTTP/1.1 200 OK\r\nX: ", &[b'a'; 65536], Duration::ZERO);
         let t = Instant::now();
-        let e = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions { timeout_ms: 3000, ..Default::default() }).unwrap_err();
+        let e = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![], ..Default::default() }, &HttpOptions { timeout_ms: 3000, ..Default::default() }).unwrap_err();
         assert!(e.contains("too large"), "{e}");
         assert!(t.elapsed() < Duration::from_millis(2500));
     }
@@ -1664,7 +1747,7 @@ mod tests {
         let port = endless(b"HTTP/1.1 200 OK\r\nX: ", b"a", Duration::from_millis(50));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions { timeout_ms: 500, ..Default::default() }).is_err());
+            let _ = tx.send(execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![], ..Default::default() }, &HttpOptions { timeout_ms: 500, ..Default::default() }).is_err());
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(4)), Ok(true));
     }
@@ -1676,9 +1759,9 @@ mod tests {
             Some(format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}").into_bytes())
         });
         let opts = HttpOptions { disable_url_encoding: true, ..Default::default() };
-        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/a?x=1 HTTP/1.1\r\nX-Evil: 1\r\nX-B: 1"), headers: vec![], body: vec![] }, &opts).unwrap();
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/a?x=1 HTTP/1.1\r\nX-Evil: 1\r\nX-B: 1"), headers: vec![], body: vec![], ..Default::default() }, &opts).unwrap();
         assert_eq!(r.text(), "0");
-        let r = execute(&HttpRequest { method: "GET / HTTP/1.1\r\nX-Evil: 1\r\nX-B:".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &opts);
+        let r = execute(&HttpRequest { method: "GET / HTTP/1.1\r\nX-Evil: 1\r\nX-B:".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![], ..Default::default() }, &opts);
         assert!(r.is_err() || r.unwrap().text() == "0");
     }
 
@@ -1750,7 +1833,7 @@ mod tests {
     fn response_cut_off_by_the_server_is_an_error() {
         let run = |resp: &'static [u8]| {
             let (port, _) = serve("127.0.0.1:0", move |_, _| Some(resp.to_vec()));
-            execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions::default())
+            execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![], ..Default::default() }, &HttpOptions::default())
         };
         for r in [
             &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\nabc"[..],
@@ -1761,5 +1844,75 @@ mod tests {
         }
         assert_eq!(run(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc").unwrap().body, b"abc");
         assert_eq!(run(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc").unwrap().body, b"abc");
+    }
+
+    #[test]
+    fn endless_body_ends_at_the_limit() {
+        for head in [&b"HTTP/1.1 200 OK\r\n\r\n"[..], b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffff\r\n"] {
+            let port = endless(head, b"0123456789", Duration::ZERO);
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), ..Default::default() }, &HttpOptions { max_response_bytes: 100_003, ..Default::default() }));
+            });
+            let r = rx.recv_timeout(Duration::from_secs(10)).expect("still reading").unwrap();
+            assert!(r.truncated && r.body.len() == 100_003 && r.body.ends_with(b"9012"));
+        }
+    }
+
+    #[test]
+    fn credentials_do_not_follow_a_redirect_to_another_service() {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let s2 = seen.clone();
+        let (target, _) = serve("127.0.0.1:0", move |_, h| {
+            *s2.lock().unwrap() = h.to_lowercase();
+            Some(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec())
+        });
+        let (port, _) = serve("127.0.0.1:0", move |_, _| Some(format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target}/\r\nContent-Length: 0\r\n\r\n").into_bytes()));
+        let h = |k: &str| (k.to_string(), "s3cret".to_string());
+        let req = HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![h("Authorization"), h("X-Api-Key"), h("Cookie"), ("X-Other".into(), "1".into())], secret_headers: vec!["x-api-key".into()], ..Default::default() };
+        execute(&req, &HttpOptions::default()).unwrap();
+        let got = seen.lock().unwrap().clone();
+        assert!(!got.contains("s3cret") && got.contains("x-other"), "{got}");
+        execute(&req, &HttpOptions { follow_auth_header: true, ..Default::default() }).unwrap();
+        assert!(seen.lock().unwrap().contains("authorization: s3cret"));
+    }
+
+    #[test]
+    fn same_service_rules() {
+        let same = |a: &str, b: &str| same_service(&url::Url::parse(a).unwrap(), &url::Url::parse(b).unwrap());
+        assert!(same("http://h/a", "http://h/b") && same("https://h/", "https://h:443/") && same("http://h/", "https://h/"));
+        assert!(!same("https://h/", "http://h/") && !same("http://h:81/", "https://h/") && !same("http://h/", "http://h:81/") && !same("http://h/", "http://g/"));
+    }
+
+    /// Without a timeout, against servers that do not answer or stop in the middle.
+    #[test]
+    fn cancel_ends_a_waiting_request_at_once() {
+        for first in [&b""[..], b"HTTP/1.1 200 OK\r\nContent-Le", b"HTTP/1.1 200 OK\r\n\r\nabc"] {
+            let port = endless(first, b"", Duration::from_secs(1));
+            let cancel = Arc::new(Cancel::default());
+            let c2 = cancel.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                set_cancel(Some(c2));
+                let _ = tx.send(execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), ..Default::default() }, &HttpOptions::default()));
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+            cancel.cancel();
+            let e = rx.recv_timeout(Duration::from_millis(1500)).expect("still waiting").unwrap_err();
+            assert_eq!(e, "Request cancelled");
+        }
+    }
+
+    #[test]
+    fn cancel_does_not_reach_a_finished_connection() {
+        POOL_LOOPBACK.with(|c| c.set(true));
+        let (port, conns) = serve("127.0.0.1:0", |_, _| Some(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()));
+        let cancel = Arc::new(Cancel::default());
+        set_cancel(Some(cancel.clone()));
+        get(format!("http://127.0.0.1:{port}/"));
+        set_cancel(None);
+        cancel.cancel();
+        get(format!("http://127.0.0.1:{port}/"));
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
     }
 }

@@ -574,7 +574,7 @@ fn token_request(auth: &Auth, params: Vec<(String, String)>, opts: &crate::http:
         params.push(("resource".into(), res));
     }
     let body = params.iter().map(|(k, v)| format!("{}={}", pct(k), pct(v))).collect::<Vec<_>>().join("&");
-    let req = HttpRequest { method: "POST".into(), url, headers, body: body.into_bytes() };
+    let req = HttpRequest { method: "POST".into(), url, headers, body: body.into_bytes(), ..Default::default() };
     let resp = crate::http::execute(&req, opts)?;
     let text = resp.text();
     let raw: Value = serde_json::from_str(&text).unwrap_or_else(|_| {

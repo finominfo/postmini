@@ -1,12 +1,11 @@
 //! Request lifecycle + collection runner (mirrors postman-runtime's item/waterfall commands).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::http::{CookieJar, HttpResponse};
+use crate::http::{Cancel, CookieJar, HttpResponse};
 use crate::model::{get_script, Collection, Item, Request};
 use crate::prepare;
 use crate::script::{self, ScriptRun, TestResult};
@@ -403,9 +402,9 @@ pub enum RunEvent {
 }
 
 /// Runs a collection. `vars` holds environment/globals/collection scopes at start.
-pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions, settings: &Settings, jar: Option<CookieJar>, cancel: Arc<AtomicBool>, mut cb: impl FnMut(RunEvent)) -> RunSummary {
+pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions, settings: &Settings, jar: Option<CookieJar>, cancel: Arc<Cancel>, mut cb: impl FnMut(RunEvent)) -> RunSummary {
     let start = std::time::Instant::now();
-    crate::http::set_cancel_flag(Some(cancel.clone()));
+    crate::http::set_cancel(Some(cancel.clone()));
     let all: Vec<(Vec<usize>, &Item)> = coll
         .requests()
         .into_iter()
@@ -423,7 +422,7 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
     let mut total_resp = 0.0;
     let mut responses = 0usize;
     'outer: for iter in 0..iterations {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             summary.stopped = true;
             break;
         }
@@ -433,7 +432,7 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
         let mut guard = 0usize;
         while idx < seq.len() {
             guard += 1;
-            if guard > 100_000 || cancel.load(Ordering::Relaxed) {
+            if guard > 100_000 || cancel.is_cancelled() {
                 summary.stopped = true;
                 break 'outer;
             }
@@ -487,7 +486,7 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
             if opts.delay_ms > 0 && idx < seq.len() {
                 // in short steps, so that Stop works during a long delay
                 let end = std::time::Instant::now() + std::time::Duration::from_millis(opts.delay_ms);
-                while !cancel.load(Ordering::Relaxed) {
+                while !cancel.is_cancelled() {
                     let left = end.saturating_duration_since(std::time::Instant::now());
                     if left.is_zero() {
                         break;
@@ -497,7 +496,7 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
             }
         }
     }
-    crate::http::set_cancel_flag(None);
+    crate::http::set_cancel(None);
     summary.total_time_ms = start.elapsed().as_secs_f64() * 1000.0;
     summary.avg_response_ms = if responses > 0 { total_resp / responses as f64 } else { 0.0 };
     cb(RunEvent::Done(summary.clone(), vars));
@@ -525,7 +524,7 @@ mod tests {
         let mut c = Collection::new("c");
         c.item.push(skipped_item("pm.globals.set('seen', (pm.globals.get('seen') || '') + pm.iterationData.get('row')); pm.execution.skipRequest();"));
         let mut seen = String::new();
-        run_collection(&c, VarContext::default(), &RunOptions { data: data_rows(2), ..options(4, 0) }, &Settings::default(), None, Arc::new(AtomicBool::new(false)), |e| {
+        run_collection(&c, VarContext::default(), &RunOptions { data: data_rows(2), ..options(4, 0) }, &Settings::default(), None, Arc::new(Cancel::default()), |e| {
             if let RunEvent::Done(_, v) = e {
                 seen = v.lookup("seen").unwrap();
             }
@@ -537,11 +536,11 @@ mod tests {
     fn stop_interrupts_the_delay() {
         let mut c = Collection::new("c");
         c.item = vec![skipped_item("pm.execution.skipRequest();"), skipped_item("pm.execution.skipRequest();")];
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Cancel::default());
         let c2 = cancel.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            c2.store(true, Ordering::Relaxed);
+            c2.cancel();
         });
         let t = std::time::Instant::now();
         let s = run_collection(&c, VarContext::default(), &options(1, 5000), &Settings::default(), None, cancel, |_| {});
@@ -563,7 +562,7 @@ mod tests {
         });
         let mut c = Collection::new("c");
         c.item = vec![Item::new_request("a", Request { url: Url::from_raw(&format!("http://127.0.0.1:{port}/")), ..Default::default() }), skipped_item("pm.execution.skipRequest();")];
-        let s = run_collection(&c, VarContext::default(), &options(1, 0), &Settings { proxy_mode: "none".into(), ..Default::default() }, None, Arc::new(AtomicBool::new(false)), |_| {});
+        let s = run_collection(&c, VarContext::default(), &options(1, 0), &Settings { proxy_mode: "none".into(), ..Default::default() }, None, Arc::new(Cancel::default()), |_| {});
         assert!(s.avg_response_ms >= 55.0, "{}", s.avg_response_ms);
     }
 }

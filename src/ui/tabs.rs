@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
@@ -582,7 +581,7 @@ pub struct RunnerTab {
     pub persist: bool,
     pub selection: Vec<(String, String, String, bool)>,
     pub rx: Option<Receiver<RunMsg>>,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: Arc<crate::http::Cancel>,
     pub results: Vec<ItemResult>,
     pub summary: Option<RunSummary>,
     pub iter: usize,
@@ -594,7 +593,7 @@ pub struct RunnerTab {
 
 impl RunnerTab {
     pub fn new(cid: &str, folder: Option<String>) -> Self {
-        RunnerTab { coll_id: cid.into(), folder, iterations: 1, delay: 0, data_path: String::new(), data: vec![], data_err: String::new(), bail: false, persist: true, selection: vec![], rx: None, cancel: Arc::new(AtomicBool::new(false)), results: vec![], summary: None, iter: 0, filter: 0, started: None, vars_before: None, env_id: None }
+        RunnerTab { coll_id: cid.into(), folder, iterations: 1, delay: 0, data_path: String::new(), data: vec![], data_err: String::new(), bail: false, persist: true, selection: vec![], rx: None, cancel: Arc::new(crate::http::Cancel::default()), results: vec![], summary: None, iter: 0, filter: 0, started: None, vars_before: None, env_id: None }
     }
     pub fn init_selection(&mut self, c: &Collection) {
         let fpath = self.folder.as_ref().and_then(|f| c.find_path_by_id(f));
@@ -746,7 +745,7 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
             ui.horizontal(|ui| {
                 if running {
                     if ui.button("■ Stop").clicked() {
-                        t.cancel.store(true, Ordering::Relaxed);
+                        t.cancel.cancel();
                     }
                     ui.spinner();
                     ui.label(format!("Iteration {} · {} requests", t.iter + 1, t.results.len()));
@@ -754,7 +753,7 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
                     let ids: Vec<String> = t.selection.iter().filter(|s| s.3).map(|s| s.0.clone()).collect();
                     let opts = RunOptions { iterations: t.iterations, delay_ms: t.delay, data: t.data.clone(), bail: t.bail, selected: Some(ids), folder: None };
                     let (tx, rx) = std::sync::mpsc::channel();
-                    t.cancel = Arc::new(AtomicBool::new(false));
+                    t.cancel = Arc::new(crate::http::Cancel::default());
                     let cancel = t.cancel.clone();
                     let ctx = ui.ctx().clone();
                     let v = vars.clone();

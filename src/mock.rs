@@ -294,7 +294,7 @@ mod tests {
         c.item.push(it);
         let m = super::start(&c, 0, 0).unwrap();
         let get = |extra: Vec<(String, String)>| {
-            let r = crate::http::HttpRequest { method: "GET".into(), url: format!("{}/users/42", m.url()), headers: extra, body: vec![] };
+            let r = crate::http::HttpRequest { method: "GET".into(), url: format!("{}/users/42", m.url()), headers: extra, body: vec![], ..Default::default() };
             crate::http::execute(&r, &crate::http::HttpOptions::default()).unwrap()
         };
         let r = get(vec![]);

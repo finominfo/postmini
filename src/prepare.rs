@@ -253,10 +253,12 @@ pub fn prepare(r: &Request, auth_def: Option<&Auth>, vars: &VarContext, behavior
         headers.push(("Accept-Encoding".into(), "gzip, deflate, br".into()));
     }
 
-    let mut req = HttpRequest { method, url, headers, body };
+    let mut req = HttpRequest { method, url, headers, body, ..Default::default() };
     let resolved_auth = auth_def.map(|a| resolve_auth(a, vars));
     if let Some(a) = &resolved_auth {
+        let before = req.headers.clone();
         auth::apply(a, &mut req, &form)?;
+        req.secret_headers = req.headers.iter().filter(|h| !before.contains(h)).map(|(k, _)| k.clone()).collect();
     }
     let opts = http_options(settings, behavior, jar);
     Ok(Prepared { req, opts, auth: resolved_auth, form })

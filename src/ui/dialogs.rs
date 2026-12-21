@@ -319,7 +319,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                                 let opts = crate::prepare::http_options(&app.settings, &serde_json::Map::new(), None);
                                 let c2 = ctx.clone();
                                 std::thread::spawn(move || {
-                                    let req = crate::http::HttpRequest { method: "GET".into(), url: u, headers: vec![("Accept".into(), "application/json, application/yaml, */*".into()), ("Accept-Encoding".into(), "gzip, deflate, br".into())], body: vec![] };
+                                    let req = crate::http::HttpRequest { method: "GET".into(), url: u, headers: vec![("Accept".into(), "application/json, application/yaml, */*".into()), ("Accept-Encoding".into(), "gzip, deflate, br".into())], body: vec![], ..Default::default() };
                                     let r = crate::http::execute(&req, &opts).and_then(|r| if r.status < 400 { Ok(r.text()) } else { Err(format!("HTTP {}", r.status)) });
                                     let _ = tx.send(r);
                                     c2.request_repaint();
