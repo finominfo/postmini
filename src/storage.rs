@@ -125,12 +125,19 @@ impl Store {
     pub fn load_environments(&self) -> Vec<Environment> {
         let mut out = vec![];
         if let Ok(rd) = std::fs::read_dir(self.dir.join("environments")) {
-            for e in rd.flatten() {
-                if let Ok(t) = std::fs::read_to_string(e.path()) {
-                    if let Ok(env) = Environment::parse(&t) {
-                        out.push(env);
-                    }
+            let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+            // our own files first: they hold the saved edits when there is another copy with the same id
+            files.sort_by_key(|p| !p.to_string_lossy().ends_with(".postman_environment.json"));
+            for p in files {
+                let Some(env) = std::fs::read_to_string(&p).ok().and_then(|t| Environment::parse(&t).ok()) else { continue };
+                if out.iter().any(|x: &Environment| x.id == env.id) {
+                    continue;
                 }
+                // as with collections: normalize to <id>.postman_environment.json, otherwise every save adds a copy
+                if self.env_path(&env.id) != p && self.save_environment(&env).is_ok() {
+                    let _ = std::fs::remove_file(&p);
+                }
+                out.push(env);
             }
         }
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -189,5 +196,31 @@ impl Store {
     }
     pub fn save_jar(&self, jar: &CookieJar) {
         crate::http::save_jar(jar, &self.dir.join("cookies.json"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn temp_store() -> Store {
+        Store::new(std::env::temp_dir().join(format!("postmini-test-{}", crate::model::new_id())))
+    }
+    /// An environment file dropped in under another name must not come back as a second copy.
+    #[test]
+    fn environment_files_are_normalized() {
+        let s = temp_store();
+        std::fs::write(s.dir.join("environments/mine.json"), r#"{"id":"e1","name":"E","values":[]}"#).unwrap();
+        std::fs::write(s.dir.join("environments/noid.json"), r#"{"name":"N","values":[]}"#).unwrap();
+        std::fs::write(s.dir.join("environments/e1.postman_environment.tmp"), r#"{"id":"e1","name":"E","values":[]}"#).unwrap();
+        let envs = s.load_environments();
+        assert_eq!(envs.len(), 2);
+        for e in &envs {
+            s.save_environment(e).unwrap();
+        }
+        assert_eq!(s.load_environments().len(), 2);
+        for e in &envs {
+            s.delete_environment(&e.id);
+        }
+        assert!(s.load_environments().is_empty());
     }
 }
