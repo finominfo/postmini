@@ -426,7 +426,7 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
             break;
         }
         cb(RunEvent::IterationStart(iter));
-        vars.data = opts.data.get(iter % opts.data.len().max(1)).map(Scope::from_map).unwrap_or_default();
+        vars.data = opts.data.get(iter).or(opts.data.last()).map(Scope::from_map).unwrap_or_default();
         let mut idx = 0usize;
         let mut guard = 0usize;
         while idx < seq.len() {
@@ -488,4 +488,34 @@ pub fn run_collection(coll: &Collection, mut vars: VarContext, opts: &RunOptions
     summary.avg_response_ms = if summary.requests > 0 { total_resp / summary.requests as f64 } else { 0.0 };
     cb(RunEvent::Done(summary.clone(), vars));
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Url;
+    fn data_rows(n: usize) -> Vec<Map<String, Value>> {
+        (0..n).map(|i| json!({ "row": i.to_string() }).as_object().cloned().unwrap()).collect()
+    }
+    fn skipped_item(code: &str) -> Item {
+        let mut it = Item::new_request("r", Request { url: Url::from_raw("http://127.0.0.1:9/"), ..Default::default() });
+        crate::model::set_script(&mut it.event, "prerequest", code);
+        it
+    }
+    fn options(iterations: usize, delay_ms: u64) -> RunOptions {
+        RunOptions { iterations, delay_ms, data: vec![], bail: false, selected: None, folder: None }
+    }
+    /// newman: iterations beyond the data file reuse its last row
+    #[test]
+    fn last_data_row_is_reused() {
+        let mut c = Collection::new("c");
+        c.item.push(skipped_item("pm.globals.set('seen', (pm.globals.get('seen') || '') + pm.iterationData.get('row')); pm.execution.skipRequest();"));
+        let mut seen = String::new();
+        run_collection(&c, VarContext::default(), &RunOptions { data: data_rows(2), ..options(4, 0) }, &Settings::default(), None, Arc::new(AtomicBool::new(false)), |e| {
+            if let RunEvent::Done(_, v) = e {
+                seen = v.lookup("seen").unwrap();
+            }
+        });
+        assert_eq!(seen, "0111");
+    }
 }
