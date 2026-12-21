@@ -224,6 +224,11 @@ fn vars_to_kv(v: &[Variable]) -> Vec<KV> {
     v.iter().map(|x| KV { key: x.key.clone(), value: value_to_string(&x.value), disabled: x.disabled, ..Default::default() }).collect()
 }
 
+fn same_variables(kv: &[KV], vars: &[Variable]) -> bool {
+    let row = |k: &KV| (k.key.clone(), k.value.clone(), k.disabled);
+    kv.iter().filter(|k| !k.key.is_empty()).map(row).eq(vars_to_kv(vars).iter().filter(|k| !k.key.is_empty()).map(row))
+}
+
 fn kv_to_vars(kv: &[KV], old: &[Variable]) -> Vec<Variable> {
     kv.iter()
         .filter(|k| !k.key.is_empty())
@@ -351,6 +356,12 @@ fn coll_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
             }
             CollSection::Variables => {
                 ui.label(RichText::new("Collection variables are available to all requests in this collection (pm.collectionVariables).").small().weak());
+                // the table has its own rows (an empty one for adding, half finished ones); start again
+                // when the variables were changed elsewhere, or an edit here would undo that
+                if t.vars_kv.as_ref().is_some_and(|kv| !same_variables(kv, &c.variable)) {
+                    t.vars_kv = None;
+                    t.bulk = false;
+                }
                 let kv = t.vars_kv.get_or_insert_with(|| vars_to_kv(&c.variable));
                 if kv_table(ui, "collvars", kv, &KvOpts { description: false, files: false, key_hint: "Variable", value_hint: "Value" }, &mut t.bulk, &mut t.bulk_text, &vars, dark) {
                     c.variable = kv_to_vars(kv, &c.variable);

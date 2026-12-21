@@ -1927,4 +1927,20 @@ mod tests {
         app.drag_move(Target::Item(a, fid), Target::Collection(b.clone()), DropPos::Into);
         assert!(matches!(&app.tabs[app.active].kind, TabKind::Request(r) if r.origin == Some((b, iid))));
     }
+
+    /// Collection variables set by a script while the Variables table is open must survive an edit there.
+    #[test]
+    fn variable_table_follows_script_changes() {
+        let (mut app, ctx) = test_app();
+        let cid = add_collection(&mut app, vec![]);
+        app.open_coll_settings(&cid, None);
+        if let TabKind::Coll(t) = &mut app.tabs[app.active].kind {
+            t.section = tabs::CollSection::Variables;
+        }
+        frame(&mut app, &ctx, 1280.0, 800.0);
+        app.collections[0].variable.push(crate::model::Variable { key: "token".into(), value: "x".into(), ..Default::default() });
+        frame(&mut app, &ctx, 1280.0, 800.0);
+        let TabKind::Coll(t) = &app.tabs[app.active].kind else { panic!() };
+        assert!(t.vars_kv.as_ref().unwrap().iter().any(|k| k.key == "token"));
+    }
 }
