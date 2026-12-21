@@ -124,11 +124,16 @@ impl VarContext {
     }
 }
 
+/// Room for values on top of the input. Variables that refer to themselves more than once would
+/// otherwise grow exponentially with the number of passes.
+const MAX_RESOLVED_GROWTH: usize = 64 * 1024 * 1024;
+
 /// Replace `{{name}}` occurrences, repeating up to 19 passes for nested vars.
 pub fn resolve_with<F: Fn(&str) -> Option<String>>(input: &str, lookup: F) -> String {
     if !input.contains("{{") {
         return input.to_string();
     }
+    let max = input.len() + MAX_RESOLVED_GROWTH;
     let mut cur = input.to_string();
     for _ in 0..19 {
         let mut out = String::with_capacity(cur.len());
@@ -153,6 +158,10 @@ pub fn resolve_with<F: Fn(&str) -> Option<String>>(input: &str, lookup: F) -> St
                         }
                     }
                     rest = &after[end + 2..];
+                    if out.len() > max {
+                        out.push_str(rest);
+                        return out;
+                    }
                 }
                 _ => {
                     out.push_str(&rest[..start + 2]);
@@ -177,11 +186,12 @@ pub fn used_vars(s: &str) -> Vec<(usize, usize, String)> {
         let start = i + st;
         let after = &s[start + 2..];
         match after.find("}}") {
-            Some(end) if !after[..end].contains('{') => {
+            Some(end) if !after[..end].contains(['{', '}']) => {
                 out.push((start, start + 2 + end + 2, after[..end].to_string()));
                 i = start + 2 + end + 2;
             }
-            _ => break,
+            Some(_) => i = start + 2,
+            None => break,
         }
     }
     out
@@ -433,5 +443,19 @@ mod tests {
         let mut e = Environment::new("e");
         e.values = vec![EnvVar::new("a", "1"), EnvVar::new("", "")];
         assert_eq!(Scope::from_env(&e).to_json(), serde_json::json!({"a": "1"}));
+    }
+
+    #[test]
+    fn self_referencing_variables_do_not_explode() {
+        let mut c = VarContext::default();
+        c.globals.set("a", Value::String("{{a}}{{a}}{{a}}{{a}}".repeat(4)));
+        let t = std::time::Instant::now();
+        assert!(c.resolve("{{a}}").len() < 300_000_000);
+        assert!(t.elapsed().as_secs() < 20);
+    }
+    #[test]
+    fn used_vars_skips_broken_braces() {
+        let names = |s: &str| used_vars(s).into_iter().map(|v| v.2).collect::<Vec<_>>();
+        assert_eq!(names("{{a {{b}} {{c}}"), vec!["b", "c"]);
     }
 }
