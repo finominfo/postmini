@@ -809,25 +809,32 @@ fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str,
     Ok(out)
 }
 
-pub fn decompress(body: Vec<u8>, encoding: &str) -> Vec<u8> {
-    let enc = encoding.trim().to_lowercase();
+/// Decode the body, keeping at most `limit` bytes: a small compressed body can expand to gigabytes.
+/// `cut` tells that the compressed data itself is incomplete; what can be decoded of it is returned.
+/// The second value is true when the result was cut at the limit.
+pub fn decompress(body: Vec<u8>, encoding: &str, limit: usize, cut: bool) -> (Vec<u8>, bool) {
     if body.is_empty() {
-        return body;
+        return (body, false);
     }
-    let mut out = Vec::new();
-    let ok = match enc.as_str() {
-        "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(&body[..]).read_to_end(&mut out).is_ok(),
-        "deflate" => flate2::read::ZlibDecoder::new(&body[..]).read_to_end(&mut out).is_ok() || {
-            out.clear();
-            flate2::read::DeflateDecoder::new(&body[..]).read_to_end(&mut out).is_ok()
-        },
-        "br" => brotli_decompressor::Decompressor::new(&body[..], 4096).read_to_end(&mut out).is_ok(),
-        _ => return body,
+    let read = |r: &mut dyn Read| -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        // one more byte tells "exactly at the limit" from "too long"
+        let ok = r.take((limit as u64).saturating_add(1)).read_to_end(&mut out).is_ok();
+        (ok || (cut && !out.is_empty())).then_some(out)
     };
-    if ok {
-        out
-    } else {
-        body
+    let out = match encoding.trim().to_lowercase().as_str() {
+        "gzip" | "x-gzip" => read(&mut flate2::read::MultiGzDecoder::new(&body[..])),
+        "deflate" => read(&mut flate2::read::ZlibDecoder::new(&body[..])).or_else(|| read(&mut flate2::read::DeflateDecoder::new(&body[..]))),
+        "br" => read(&mut brotli_decompressor::Decompressor::new(&body[..], 4096)),
+        _ => None,
+    };
+    match out {
+        Some(mut o) => {
+            let over = o.len() > limit;
+            o.truncate(limit);
+            (o, over)
+        }
+        None => (body, false),
     }
 }
 
@@ -1101,7 +1108,8 @@ fn exchange_on(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline, u: &P
     };
     let BodyRead { data, wire, truncated, complete } = read_body(&mut rd, &resp_headers, &req.method, status, opts.max_response_bytes, deadline)?;
     let enc = resp_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-encoding")).map(|(_, v)| v.clone()).unwrap_or_default();
-    let body = decompress(data, &enc);
+    let (body, over_limit) = decompress(data, &enc, opts.max_response_bytes, truncated);
+    let truncated = truncated || over_limit;
     let download_ms = ms(t_dl.elapsed());
     store_cookies(opts, &full_url, &resp_headers);
 
@@ -1496,5 +1504,22 @@ mod tests {
         let u = parse_url("http://[::1]:8080/x", true).unwrap();
         assert_eq!(u.host, "::1");
         assert_eq!(u.host_header(), "[::1]:8080");
+    }
+
+    #[test]
+    fn decompressed_size_is_limited() {
+        use std::io::Write as _;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        e.write_all(&vec![b'a'; 20_000_000]).unwrap();
+        let gz = e.finish().unwrap();
+        let (port, _) = serve("127.0.0.1:0", move |_, _| {
+            let mut r = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", gz.len()).into_bytes();
+            r.extend(&gz);
+            Some(r)
+        });
+        let r = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions { max_response_bytes: 1_000_000, ..Default::default() }).unwrap();
+        assert!(r.truncated);
+        assert_eq!(r.body.len(), 1_000_000);
+        assert!(r.body.iter().all(|b| *b == b'a'));
     }
 }
