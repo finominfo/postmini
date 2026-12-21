@@ -580,9 +580,43 @@ fn parse_proxy(s: &str) -> Option<ParsedProxy> {
     Some(ParsedProxy { kind, host, port, user })
 }
 
-fn read_line_raw<R: BufRead>(r: &mut R) -> io::Result<String> {
+/// Most bytes accepted for the status line and headers (or for one chunk size line).
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
+
+fn read_err(e: io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "ESOCKETTIMEDOUT: Response timed out".into(),
+        _ => e.to_string(),
+    }
+}
+
+/// Read one line. `left` is the number of bytes the peer may still send, and the deadline is checked
+/// for every read: a server that keeps sending bytes without a line break must not use up the memory
+/// or keep the request alive forever.
+fn read_line_raw<R: BufRead>(r: &mut R, left: &mut usize, deadline: &Deadline) -> Result<String, String> {
     let mut buf = Vec::new();
-    r.read_until(b'\n', &mut buf)?;
+    loop {
+        deadline.remaining()?;
+        let (used, done) = match r.fill_buf() {
+            Ok(b) => match b.iter().position(|c| *c == b'\n') {
+                Some(i) => {
+                    buf.extend_from_slice(&b[..=i]);
+                    (i + 1, true)
+                }
+                None => {
+                    buf.extend_from_slice(b);
+                    (b.len(), b.is_empty())
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(read_err(e)),
+        };
+        r.consume(used);
+        *left = left.checked_sub(used).ok_or("Response header is too large")?;
+        if done {
+            break;
+        }
+    }
     while buf.last() == Some(&b'\n') || buf.last() == Some(&b'\r') {
         buf.pop();
     }
@@ -672,9 +706,10 @@ fn connect_dl(u: &ParsedUrl, opts: &HttpOptions, deadline: &Deadline, alpn_http1
                 req.push_str("\r\n");
                 tcp.write_all(req.as_bytes()).map_err(|e| format!("Proxy: {e}"))?;
                 let mut rd = BufReader::new(&mut tcp);
-                let status = read_line_raw(&mut rd).map_err(|e| format!("Proxy: {e}"))?;
+                let mut left = MAX_HEADER_BYTES;
+                let status = read_line_raw(&mut rd, &mut left, deadline).map_err(|e| format!("Proxy: {e}"))?;
                 loop {
-                    let l = read_line_raw(&mut rd).map_err(|e| format!("Proxy: {e}"))?;
+                    let l = read_line_raw(&mut rd, &mut left, deadline).map_err(|e| format!("Proxy: {e}"))?;
                     if l.is_empty() {
                         break;
                     }
@@ -748,7 +783,7 @@ fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str,
             let n = match rd.read(&mut buf[..left.min(64 * 1024)]) {
                 Ok(n) => n,
                 Err(e) if until_close && matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => 0,
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(read_err(e)),
             };
             if n == 0 {
                 return Ok(len.is_none());
@@ -767,8 +802,7 @@ fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str,
     let te = get("transfer-encoding").unwrap_or_default().to_lowercase();
     if te.contains("chunked") {
         loop {
-            deadline.remaining()?;
-            let line = read_line_raw(rd).map_err(|e| e.to_string())?;
+            let line = read_line_raw(rd, &mut { MAX_HEADER_BYTES }, deadline)?;
             out.wire += line.len() + 2;
             let size_s = line.split(';').next().unwrap_or("").trim();
             if size_s.is_empty() {
@@ -779,8 +813,9 @@ fn read_body<R: BufRead>(rd: &mut R, headers: &[(String, String)], method: &str,
             let size = usize::from_str_radix(size_s, 16).map_err(|_| format!("Invalid chunk size: {}", line.chars().take(40).collect::<String>()))?;
             if size == 0 {
                 // trailers
+                let mut left = MAX_HEADER_BYTES;
                 loop {
-                    let l = read_line_raw(rd).map_err(|e| e.to_string())?;
+                    let l = read_line_raw(rd, &mut left, deadline)?;
                     if l.is_empty() {
                         break;
                     }
@@ -1080,8 +1115,9 @@ fn exchange_on(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline, u: &P
     let t_dl = Instant::now();
 
     // status + headers (skip 1xx)
+    let mut left = MAX_HEADER_BYTES;
     let (status, reason, version, resp_headers, header_bytes) = loop {
-        let status_line = read_line_raw(&mut rd).map_err(|e| e.to_string())?;
+        let status_line = read_line_raw(&mut rd, &mut left, deadline)?;
         let mut header_bytes = status_line.len() + 2;
         let mut parts = status_line.splitn(3, ' ');
         let version = parts.next().unwrap_or("").to_string();
@@ -1092,7 +1128,7 @@ fn exchange_on(req: &HttpRequest, opts: &HttpOptions, deadline: &Deadline, u: &P
         let reason = parts.next().unwrap_or("").to_string();
         let mut hs = Vec::new();
         loop {
-            let l = read_line_raw(&mut rd).map_err(|e| e.to_string())?;
+            let l = read_line_raw(&mut rd, &mut left, deadline)?;
             header_bytes += l.len() + 2;
             if l.is_empty() {
                 break;
@@ -1521,5 +1557,43 @@ mod tests {
         assert!(r.truncated);
         assert_eq!(r.body.len(), 1_000_000);
         assert!(r.body.iter().all(|b| *b == b'a'));
+    }
+
+    /// Server that writes `first` and then `rest` again and again until the client goes away.
+    fn endless(first: &'static [u8], rest: &'static [u8], pause: Duration) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 4096];
+                    let _ = s.read(&mut b);
+                    let _ = s.write_all(first);
+                    while s.write_all(rest).is_ok() {
+                        std::thread::sleep(pause);
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn endless_header_line_is_rejected() {
+        let port = endless(b"HTTP/1.1 200 OK\r\nX: ", &[b'a'; 65536], Duration::ZERO);
+        let t = Instant::now();
+        let e = execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions { timeout_ms: 3000, ..Default::default() }).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        assert!(t.elapsed() < Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn dripping_headers_respect_the_timeout() {
+        let port = endless(b"HTTP/1.1 200 OK\r\nX: ", b"a", Duration::from_millis(50));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(execute(&HttpRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: vec![] }, &HttpOptions { timeout_ms: 500, ..Default::default() }).is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(4)), Ok(true));
     }
 }
