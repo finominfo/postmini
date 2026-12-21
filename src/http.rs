@@ -583,10 +583,11 @@ fn parse_proxy(s: &str) -> Option<ParsedProxy> {
         None => (None, rest),
     };
     let def = if kind.starts_with("socks") { 1080 } else if kind == "https" { 443 } else { 8080 };
-    let (host, port) = match hp.rfind(':') {
-        Some(i) => (hp[..i].to_string(), hp[i + 1..].parse().unwrap_or(def)),
-        None => (hp.to_string(), def),
+    let (host, port) = match hp.rfind(':').filter(|i| !hp[*i..].contains(']')) {
+        Some(i) => (&hp[..i], hp[i + 1..].parse().unwrap_or(def)),
+        None => (hp, def),
     };
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
     Some(ParsedProxy { kind, host, port, user })
 }
 
@@ -635,6 +636,10 @@ fn read_line_raw<R: BufRead>(r: &mut R, left: &mut usize, deadline: &Deadline) -
 
 fn socks5_connect(s: &mut TcpStream, host: &str, port: u16, user: &Option<(String, String)>) -> Result<(), String> {
     let e = |x: io::Error| format!("SOCKS5: {x}");
+    // lengths are sent in one byte
+    if host.len() > 255 || user.as_ref().is_some_and(|(u, p)| u.len() > 255 || p.len() > 255) {
+        return Err("SOCKS5: host name, user name or password is longer than 255 bytes".into());
+    }
     let methods: &[u8] = if user.is_some() { &[0x05, 0x02, 0x00, 0x02] } else { &[0x05, 0x01, 0x00] };
     s.write_all(methods).map_err(e)?;
     let mut resp = [0u8; 2];
@@ -1646,5 +1651,19 @@ mod tests {
         let u = parse_url("localhost:3000/cb?next=https://a.com/x", true).unwrap();
         assert_eq!((u.scheme.as_str(), u.host.as_str(), u.target.as_str()), ("http", "localhost", "/cb?next=https://a.com/x"));
         assert_eq!(parse_url("https://münchen.example/ő", true).unwrap().host, "xn--mnchen-3ya.example");
+    }
+
+    #[test]
+    fn ipv6_proxy_address() {
+        let p = parse_proxy("http://[::1]:3128").unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("::1", 3128));
+    }
+
+    #[test]
+    fn socks_lengths_are_checked() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let e = socks5_connect(&mut s, &"a".repeat(300), 80, &None).unwrap_err();
+        assert!(e.contains("255"));
     }
 }
