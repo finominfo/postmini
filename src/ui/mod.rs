@@ -1666,6 +1666,9 @@ impl App {
         let ctx = ui.ctx().clone();
         self.apply_style(&ctx);
         self.poll();
+        for i in 0..self.tabs.len() {
+            tabs::poll_runner(self, i);
+        }
         let mut actions: Vec<Action> = Vec::new();
         if ctx.input(|i| i.events.iter().any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::MouseMoved(_)))) {
             self.state_changed = true;
@@ -2022,5 +2025,37 @@ mod tests {
         let input = egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers }], ..Default::default() };
         ctx.run_ui(input, |ui| app.ui_inner(ui)).textures_delta.clear();
         assert_eq!(app.active, 2);
+    }
+
+    /// The result of a run must be processed even if another tab is shown.
+    #[test]
+    fn runner_finishes_in_the_background() {
+        let (mut app, ctx) = test_app();
+        let cid = add_collection(&mut app, vec![]);
+        let mut t = RunnerTab::new(&cid, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let before = app.var_ctx(Some(&cid));
+        let mut after = before.clone();
+        after.globals.set("g", "1".into());
+        tx.send(tabs::RunMsg::Item(Default::default(), vec![])).unwrap();
+        tx.send(tabs::RunMsg::Done(Default::default(), Box::new(after))).unwrap();
+        t.rx = Some(rx);
+        t.vars_before = Some(before);
+        app.push_tab(TabKind::Runner(Box::new(t)));
+        app.active = 0;
+        frame(&mut app, &ctx, 1280.0, 800.0);
+        let TabKind::Runner(t) = &app.tabs[1].kind else { panic!() };
+        assert!(t.rx.is_none() && t.summary.is_some() && t.results.len() == 1);
+        assert!(app.globals.values.iter().any(|v| v.key == "g"));
+    }
+    #[test]
+    fn runner_whose_thread_died_does_not_run_forever() {
+        let (mut app, ctx) = test_app();
+        let cid = add_collection(&mut app, vec![]);
+        let mut t = RunnerTab::new(&cid, None);
+        t.rx = Some(std::sync::mpsc::channel().1);
+        app.push_tab(TabKind::Runner(Box::new(t)));
+        frame(&mut app, &ctx, 1280.0, 800.0);
+        assert!(matches!(&app.tabs[1].kind, TabKind::Runner(t) if t.rx.is_none()));
     }
 }

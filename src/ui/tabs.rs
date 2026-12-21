@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
 use egui::{Color32, RichText, Ui};
@@ -612,25 +612,36 @@ impl RunnerTab {
     }
 }
 
-fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
-    // poll
+/// Take the results of a run; called for every runner tab, not only for the visible one.
+pub fn poll_runner(app: &mut App, i: usize) {
+    let mut console: Vec<ConsoleEntry> = vec![];
+    let mut ended = false;
     let mut done: Option<(RunSummary, VarContext)> = None;
     if let TabKind::Runner(t) = &mut app.tabs[i].kind {
         if let Some(rx) = &t.rx {
-            while let Ok(m) = rx.try_recv() {
+            loop {
+                let m = match rx.try_recv() {
+                    Ok(m) => m,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        // the thread ended without a summary
+                        ended = done.is_none();
+                        break;
+                    }
+                };
                 match m {
                     RunMsg::Iter(n) => t.iter = n,
                     RunMsg::Item(r, cons) => {
                         t.results.push(*r);
                         for c in cons {
-                            actions.push(Action::Console(c));
+                            console.push(c);
                         }
                     }
                     RunMsg::Done(s, v) => done = Some((*s, *v)),
                 }
             }
         }
-        if done.is_some() {
+        if done.is_some() || ended {
             t.rx = None;
         }
     }
@@ -648,6 +659,13 @@ fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
             }
         }
     }
+    console.into_iter().for_each(|c| app.log(c));
+    if ended {
+        app.error("Internal error: the run ended unexpectedly");
+    }
+}
+
+fn runner_tab(app: &mut App, i: usize, ui: &mut Ui, actions: &mut Vec<Action>) {
     let env_name = app.active_env().map(|e| e.name.clone()).unwrap_or_else(|| "No Environment".into());
     let TabKind::Runner(t) = &app.tabs[i].kind else { return };
     let cid = t.coll_id.clone();
