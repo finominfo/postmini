@@ -222,6 +222,9 @@ pub enum Action {
     Save(u64),
     SaveAs(u64),
     CloseTab(u64),
+    CloseTabs(Vec<u64>),
+    SaveAndClose(u64, Vec<u64>),
+    DiscardAndClose(u64, Vec<u64>),
     CloseOthers(u64),
     DuplicateTab(u64),
     SaveExample(u64),
@@ -1028,12 +1031,16 @@ impl App {
                     self.dialog = Some(dialogs::Dialog::save_as(id, &self.tabs[i]));
                 }
             }
-            Action::CloseTab(id) => self.close_tab(id, false),
+            Action::CloseTab(id) => self.close_tabs(vec![id]),
+            Action::CloseTabs(ids) => self.close_tabs(ids),
+            Action::SaveAndClose(id, rest) => self.save_and_close(id, rest),
+            Action::DiscardAndClose(id, rest) => {
+                // at once: a Cancel at the next question must not leave it open without its unsaved mark
+                self.close_tab(id);
+                self.close_tabs(rest);
+            }
             Action::CloseOthers(id) => {
-                let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).filter(|t| *t != id).collect();
-                for t in ids {
-                    self.close_tab(t, true);
-                }
+                self.close_tabs(self.tabs.iter().map(|t| t.id).filter(|t| *t != id).collect());
             }
             Action::DuplicateTab(id) => {
                 if let Some(i) = self.tab_index(id) {
@@ -1123,16 +1130,40 @@ impl App {
         }
     }
 
-    fn close_tab(&mut self, id: u64, force: bool) {
-        let Some(i) = self.tab_index(id) else { return };
-        if !force {
-            if let TabKind::Request(r) = &self.tabs[i].kind {
-                if r.dirty && r.origin.is_some() {
-                    self.dialog = Some(dialogs::Dialog::ConfirmClose { tab: id, name: r.item.name.clone() });
-                    return;
+    fn is_dirty(&self, id: u64) -> bool {
+        self.tabs.iter().any(|t| t.id == id && matches!(&t.kind, TabKind::Request(r) if r.dirty))
+    }
+
+    /// Asks about the tabs with unsaved work one by one, before closing any other: Cancel keeps all that is left.
+    fn close_tabs(&mut self, mut ids: Vec<u64>) {
+        if let Some(p) = ids.iter().position(|id| self.is_dirty(*id)) {
+            let tab = ids.remove(p);
+            if let Some(i) = self.tab_index(tab) {
+                self.active = i;
+                if let TabKind::Request(r) = &self.tabs[i].kind {
+                    self.dialog = Some(dialogs::Dialog::ConfirmClose { tab, name: r.item.name.clone(), rest: ids });
                 }
             }
+            return;
         }
+        for id in ids {
+            self.close_tab(id);
+        }
+    }
+
+    fn save_and_close(&mut self, id: u64, mut rest: Vec<u64>) {
+        self.save_tab(id);
+        if !self.is_dirty(id) {
+            rest.insert(0, id);
+            self.close_tabs(rest);
+        } else if let Some(dialogs::Dialog::SaveAs { then_close, .. }) = &mut self.dialog {
+            // not in a collection yet: the user chooses the place first
+            *then_close = Some(rest);
+        }
+    }
+
+    fn close_tab(&mut self, id: u64) {
+        let Some(i) = self.tab_index(id) else { return };
         if let TabKind::Ws(w) = &self.tabs[i].kind {
             if let Some(c) = &w.conn {
                 let _ = c.tx.send(crate::ws::WsCmd::Close);
@@ -2057,5 +2088,45 @@ mod tests {
         app.push_tab(TabKind::Runner(Box::new(t)));
         frame(&mut app, &ctx, 1280.0, 800.0);
         assert!(matches!(&app.tabs[1].kind, TabKind::Runner(t) if t.rx.is_none()));
+    }
+
+    #[test]
+    fn closing_tabs_asks_about_unsaved_work() {
+        let (mut app, ctx) = test_app();
+        app.tabs.clear();
+        let item = Item::new_request("saved", Request::default());
+        let iid = item.id().to_string();
+        let cid = add_collection(&mut app, vec![item]);
+        app.open_item(&cid, &iid);
+        let stored = app.tabs[app.active].id;
+        let keep = app.new_request_tab(Item::new_request("keep", Request::default()), None);
+        let clean = app.new_request_tab(Item::new_request("clean", Request::default()), None);
+        let untitled = app.new_request_tab(Item::new_request("Untitled Request", Request::default()), None);
+        for t in &mut app.tabs {
+            if let TabKind::Request(r) = &mut t.kind {
+                r.dirty = t.id == untitled || t.id == stored;
+            }
+        }
+        // never saved request: asks, nothing is closed yet
+        app.close_tabs(vec![untitled]);
+        assert!(matches!(&app.dialog, Some(dialogs::Dialog::ConfirmClose { tab, .. }) if *tab == untitled));
+        assert_eq!(app.tabs.len(), 4);
+        // close others: one question after the other, the clean tab is not closed before the answers
+        app.dialog = None;
+        app.close_tabs(vec![clean, untitled, stored]);
+        let Some(dialogs::Dialog::ConfirmClose { tab, rest, .. }) = app.dialog.take() else { panic!() };
+        assert_eq!((tab, app.tabs.len()), (untitled, 4));
+        // "Save" of a request without a collection asks for the place and remembers the rest
+        app.save_and_close(tab, rest);
+        let Some(dialogs::Dialog::SaveAs { then_close: Some(rest), .. }) = app.dialog.take() else { panic!() };
+        assert_eq!(app.tabs.len(), 4);
+        // "Don't save"
+        app.handle(Action::DiscardAndClose(untitled, rest), &ctx);
+        assert_eq!(app.tabs.len(), 3);
+        let Some(dialogs::Dialog::ConfirmClose { tab, rest, .. }) = app.dialog.take() else { panic!() };
+        assert_eq!(tab, stored);
+        app.save_and_close(tab, rest);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [keep]);
     }
 }

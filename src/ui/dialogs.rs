@@ -7,14 +7,16 @@ use crate::settings::Settings;
 
 pub enum Dialog {
     Rename { target: Target, name: String },
-    SaveAs { tab: u64, name: String, coll: Option<String>, folder: Option<String>, new_coll: String },
+    /// `then_close`: close the tab and these ones after saving
+    SaveAs { tab: u64, name: String, coll: Option<String>, folder: Option<String>, new_coll: String, then_close: Option<Vec<u64>> },
     Import { text: String, path: String, url: String, error: String, mode: u8, busy: Option<Receiver<Result<String, String>>> },
     Settings { draft: Box<Settings>, section: u8 },
     Code { tab: u64, lang: usize },
     Cookies { filter: String, domain: String, raw: String, error: String },
     ConfirmDelete { target: Target, label: String },
     ConfirmDeleteEnv { id: String, name: String },
-    ConfirmClose { tab: u64, name: String },
+    /// `rest`: further tabs to close after this one
+    ConfirmClose { tab: u64, name: String, rest: Vec<u64> },
     Mock { coll_id: String, port: String, delay: String },
     Text { title: String, text: String },
     Export { name: String, data: Vec<u8>, path: String, msg: String },
@@ -35,7 +37,7 @@ impl Dialog {
             TabKind::Request(r) => (r.item.name.clone(), r.origin.as_ref().map(|o| o.0.clone())),
             _ => (String::new(), None),
         };
-        Dialog::SaveAs { tab, name, coll, folder: None, new_coll: String::new() }
+        Dialog::SaveAs { tab, name, coll, folder: None, new_coll: String::new(), then_close: None }
     }
     pub fn export(name: String, json: String) -> Self {
         Self::save_bytes(name, json.into_bytes())
@@ -155,22 +157,16 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                 });
             });
         }
-        Dialog::ConfirmClose { tab, name } => {
+        Dialog::ConfirmClose { tab, name, rest } => {
             modal(ctx, "Unsaved changes", 380.0, &mut open, |ui| {
                 ui.label(format!("\"{name}\" has unsaved changes. Save before closing?"));
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
-                        actions.push(Action::Save(*tab));
-                        actions.push(Action::CloseTab(*tab));
+                        actions.push(Action::SaveAndClose(*tab, std::mem::take(rest)));
                         close = true;
                     }
                     if ui.button("Don't save").clicked() {
-                        if let Some(i) = app.tab_index(*tab) {
-                            if let TabKind::Request(r) = &mut app.tabs[i].kind {
-                                r.dirty = false;
-                            }
-                        }
-                        actions.push(Action::CloseTab(*tab));
+                        actions.push(Action::DiscardAndClose(*tab, std::mem::take(rest)));
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -179,7 +175,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                 });
             });
         }
-        Dialog::SaveAs { tab, name, coll, folder, new_coll } => {
+        Dialog::SaveAs { tab, name, coll, folder, new_coll, then_close } => {
             modal(ctx, "Save request", 460.0, &mut open, |ui| {
                 ui.label("Request name");
                 ui.add_sized([420.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(name));
@@ -249,6 +245,10 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                                     app.expanded.insert(f.clone());
                                 }
                                 actions.push(Action::Toast("Saved".into()));
+                                if let Some(rest) = then_close {
+                                    rest.insert(0, *tab);
+                                    actions.push(Action::CloseTabs(std::mem::take(rest)));
+                                }
                             }
                         }
                         close = true;
