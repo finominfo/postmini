@@ -180,4 +180,22 @@ mod tests {
         c.tx.send(WsCmd::Text("x".repeat(12_000_000))).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), 12_000_000);
     }
+
+    /// ws:// through an HTTP proxy needs a CONNECT tunnel as well
+    #[test]
+    fn plain_websocket_uses_a_proxy_tunnel() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut line = String::new();
+            std::io::BufReader::new(l.accept().unwrap().0).read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+        });
+        let mut s = Settings { proxy_mode: "custom".into(), ..Default::default() };
+        s.proxy = crate::http::ProxyCfg { url: format!("http://127.0.0.1:{port}"), bypass: String::new(), http: true, https: true };
+        let _c = connect("ws://example.invalid/chat", vec![], &s, || {});
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().trim(), "CONNECT example.invalid:80 HTTP/1.1");
+    }
 }

@@ -739,7 +739,7 @@ fn connect_dl(u: &ParsedUrl, opts: &HttpOptions, deadline: &Deadline, alpn_http1
             if let Some((user, pass)) = &p.user {
                 proxy_auth = Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))));
             }
-            if secure {
+            if secure || u.scheme == "ws" {
                 // CONNECT tunnel
                 let h = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
                 let mut req = format!("CONNECT {h}:{p} HTTP/1.1\r\nHost: {h}:{p}\r\n", p = u.port);
