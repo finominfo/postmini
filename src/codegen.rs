@@ -117,6 +117,7 @@ pub fn generate(lang: &str, i: &CodeInput) -> String {
                 }
                 CodeBody::Multipart(f) => {
                     for (k, v, file) in f {
+                        let v = v.replace('\\', "\\\\").replace('"', "\\\"");
                         o.push_str(&format!(" \\\n--form {}", sh(&if *file { format!("{k}=@\"{v}\"") } else { format!("{k}=\"{v}\"") })));
                     }
                 }
@@ -649,4 +650,21 @@ fn py_literal(v: &serde_json::Value, ind: usize) -> String {
 #[allow(dead_code)]
 pub fn url_only(raw: &str) -> Url {
     Url::from_raw(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn input(body: CodeBody) -> CodeInput {
+        CodeInput { method: "POST".into(), url: "http://h/".into(), headers: vec![], body }
+    }
+    fn reimport(lang: &str, body: CodeBody) -> crate::model::Body {
+        crate::importer::parse_curl(&generate(lang, &input(body))).unwrap().body.unwrap()
+    }
+    #[test]
+    fn curl_form_round_trip() {
+        let b = reimport("cURL", CodeBody::Multipart(vec![("k".into(), "say \"hi\" \\ x".into(), false), ("f".into(), "/tmp/a b.txt".into(), true)]));
+        assert_eq!(b.formdata[0].value, "say \"hi\" \\ x");
+        assert_eq!(b.formdata[1].src_path(), "/tmp/a b.txt");
+    }
 }

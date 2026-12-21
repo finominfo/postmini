@@ -130,6 +130,34 @@ pub fn is_curl(s: &str) -> bool {
     t.starts_with("curl ") || t.starts_with("curl.exe ") || t.starts_with("curl\n")
 }
 
+/// Unquote a cURL form value: `"a \"b\""` or `@"path";type=text/plain`. For quoted values the type
+/// (empty if there is none) is returned separately, since the value itself may contain `;`.
+fn form_value(v: &str) -> (String, Option<String>) {
+    let (prefix, rest) = match v.chars().next() {
+        Some(c @ ('@' | '<')) => (Some(c), &v[1..]),
+        _ => (None, v),
+    };
+    let Some(q) = rest.strip_prefix('"') else { return (v.to_string(), None) };
+    let mut out: String = prefix.into_iter().collect();
+    let mut chars = q.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some((_, e @ ('"' | '\\'))) => out.push(e),
+                Some((_, e)) => out.extend(['\\', e]),
+                None => out.push('\\'),
+            },
+            '"' => {
+                let ct = q[i + 1..].split(';').find_map(|p| p.trim().strip_prefix("type=")).unwrap_or("");
+                return (out, Some(ct.to_string()));
+            }
+            c => out.push(c),
+        }
+    }
+    // no closing quote: not a quoted value after all
+    (v.to_string(), None)
+}
+
 /// Split combined short options: `-sSLXPOST` is `-s -S -L -X POST`, `-d{}` is `-d {}`.
 fn split_short_options(t: &str) -> Option<Vec<String>> {
     const WITH_VALUE: &str = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
@@ -218,8 +246,11 @@ pub fn parse_curl(cmd: &str) -> Result<Request, String> {
             "-F" | "--form" | "--form-string" => {
                 let f = arg(&inline);
                 if let Some((k, v)) = f.split_once('=') {
+                    let (v, quoted_type) = if flag == "--form-string" { (v.to_string(), None) } else { form_value(v) };
+                    let v = v.as_str();
                     if let Some(path) = v.strip_prefix('@').filter(|_| flag != "--form-string") {
                         let (p, ct) = match path.split_once(";type=") {
+                            _ if quoted_type.is_some() => (path.to_string(), quoted_type.filter(|t| !t.is_empty())),
                             Some((p, ct)) => (p.to_string(), Some(ct.to_string())),
                             None => (path.split(';').next().unwrap_or("").to_string(), None),
                         };
