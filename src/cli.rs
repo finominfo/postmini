@@ -102,6 +102,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         *i += 1;
         args.get(*i).cloned().ok_or_else(|| format!("Missing value for {}", args[*i - 1]))
     };
+    let number = |i: &mut usize| -> Result<u64, String> { val(i)?.parse().map_err(|_| format!("Invalid value for {}: {}", args[*i - 1], args[*i])) };
     while i < args.len() {
         let a = args[i].as_str();
         match a {
@@ -112,9 +113,9 @@ fn run(args: &[String]) -> Result<i32, String> {
             "--folder" => folder = Some(val(&mut i)?),
             "--env-var" => env_vars.push(val(&mut i)?),
             "--global-var" => global_vars.push(val(&mut i)?),
-            "--delay-request" => delay = val(&mut i)?.parse().unwrap_or(0),
-            "--timeout-request" => settings.timeout_ms = val(&mut i)?.parse().unwrap_or(0),
-            "--timeout-script" => settings.script_timeout_ms = val(&mut i)?.parse().unwrap_or(10_000),
+            "--delay-request" => delay = number(&mut i)?,
+            "--timeout-request" => settings.timeout_ms = number(&mut i)?,
+            "--timeout-script" => settings.script_timeout_ms = number(&mut i)?,
             "--timeout" => {
                 let _ = val(&mut i)?;
             }
@@ -353,5 +354,13 @@ mod tests {
         assert_eq!(cli(&failing(""), &[]).0, 1);
         assert_eq!(cli(&failing(""), &["-x"]).0, 0);
         assert_eq!(cli(&failing(""), &["--suppress-exit-code"]).0, 0);
+    }
+
+    #[test]
+    fn invalid_numbers_are_reported() {
+        for o in ["--timeout-request", "--delay-request", "--timeout-script"] {
+            let (code, junit) = cli(&failing(""), &["-x", o, "5s"]);
+            assert_eq!((code, junit.as_str()), (1, ""), "{o}");
+        }
     }
 }
