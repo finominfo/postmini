@@ -28,6 +28,7 @@ RUN OPTIONS:
   -k, --insecure                   disable SSL verification
       --ignore-redirects           do not follow redirects
       --bail                       stop on first error / failed test
+  -x, --suppress-exit-code         exit with 0 even if tests fail
       --silent                     no console output
       --verbose                    print request/response details
       --export-environment <file>  write final environment
@@ -85,6 +86,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     let mut settings = Settings::default();
     settings.proxy_mode = "system".into();
     let mut bail = false;
+    let mut suppress_exit_code = false;
     let mut silent = false;
     let mut verbose = false;
     let mut delay = 0u64;
@@ -137,7 +139,8 @@ fn run(args: &[String]) -> Result<i32, String> {
                 settings.proxy_mode = "custom".into();
                 settings.proxy.url = val(&mut i)?;
             }
-            "--color" | "--disable-unicode" | "--no-color" | "--suppress-exit-code" | "-x" => {
+            "--suppress-exit-code" | "-x" => suppress_exit_code = true,
+            "--color" | "--disable-unicode" | "--no-color" => {
                 if a == "--color" {
                     let _ = val(&mut i)?;
                 }
@@ -323,5 +326,32 @@ fn run(args: &[String]) -> Result<i32, String> {
         x.push_str("</testsuites>\n");
         std::fs::write(&p, x).map_err(|e| e.to_string())?;
     }
+    if suppress_exit_code {
+        return Ok(0);
+    }
     Ok(if summary.tests_failed > 0 || summary.failed_requests > 0 || summary.results.iter().any(|r| r.error.is_some()) { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn cli(collection: &str, extra: &[&str]) -> (i32, String) {
+        let dir = std::env::temp_dir().join(format!("postmini-test-{}", crate::model::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        std::fs::write(file("c.json"), collection).unwrap();
+        let mut a: Vec<String> = ["run", &file("c.json"), "--silent", "--reporter-junit-export", &file("j.xml")].iter().map(|s| s.to_string()).collect();
+        a.extend(extra.iter().map(|s| s.to_string()));
+        let code = main(a);
+        (code, std::fs::read_to_string(file("j.xml")).unwrap_or_default())
+    }
+    fn failing(code: &str) -> String {
+        serde_json::json!({"info": {"name": "c"}, "item": [{"name": "r", "request": "http://127.0.0.1:1/", "event": [{"listen": "prerequest", "script": {"exec": code}}]}]}).to_string()
+    }
+    #[test]
+    fn suppress_exit_code() {
+        assert_eq!(cli(&failing(""), &[]).0, 1);
+        assert_eq!(cli(&failing(""), &["-x"]).0, 0);
+        assert_eq!(cli(&failing(""), &["--suppress-exit-code"]).0, 0);
+    }
 }
