@@ -680,6 +680,10 @@ pub fn oauth2_get_token(auth: &Auth, opts: &crate::http::HttpOptions) -> Result<
             if url.is_empty() {
                 return Err("Auth URL is required".into());
             }
+            let scheme = url.trim_start().to_lowercase();
+            if !scheme.starts_with("http://") && !scheme.starts_with("https://") {
+                return Err("Auth URL must start with http:// or https://".into());
+            }
             url = add_query(&url, "response_type", if grant == "implicit" { "token" } else { "code" });
             url = add_query(&url, "client_id", &auth.get("clientId"));
             url = add_query(&url, "redirect_uri", &redirect);
@@ -803,5 +807,13 @@ mod tests {
         });
         let q = rx.recv_timeout(std::time::Duration::from_secs(8)).expect("still waiting").unwrap();
         assert_eq!(q, vec![("code".to_string(), "abc".to_string())]);
+    }
+
+    /// The URL can come from an imported collection and is passed to the shell of the operating system.
+    #[test]
+    fn auth_url_must_be_a_web_address() {
+        let mut a = Auth::new("oauth2");
+        a.set_str("authUrl", "file:///tmp/x");
+        assert!(oauth2_get_token(&a, &Default::default()).unwrap_err().contains("http"));
     }
 }
